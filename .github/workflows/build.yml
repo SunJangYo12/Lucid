@@ -5,10 +5,10 @@ on:
     branches: [mywork]
   pull_request:
     branches: [mywork]
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # wajib untuk membuat release
+
 
 jobs:
   build:
@@ -18,42 +18,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build di ubuntu:22.04
-        id: build
         run: |
           mkdir -p out
-
           set +e
 
-          docker run --rm \
-            -v "$PWD:/work" \
-            -w /work \
-            ubuntu:22.04 bash -euxc '
-              apt-get update
+          docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git autoconf automake libtool pkg-config gawk xz-utils wget
 
-              DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                build-essential git autoconf automake libtool \
-                pkg-config gawk xz-utils wget
+            # ... langkah build kernel kamu di sini ...
+            git clone https://github.com/richfelker/musl-cross-make.git
+            mkdir -p musl-cross-make/sources
+            cp vendor/config.sub musl-cross-make/sources
+            cd musl-cross-make
+            git checkout 26bb55104559325b5e840911742220268f556d7a
+            cd sources
+            sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
+            cd ..
+            make TARGET=x86_64-linux-musl GNU_SITE=https://ftp.gnu.org/gnu install -j$(nproc)
 
-              # Build musl
-              git clone https://github.com/richfelker/musl-cross-make.git
-
-              mkdir -p musl-cross-make/sources
-              cp vendor/config.sub musl-cross-make/sources/
-
-              cd musl-cross-make
-
-              git checkout 26bb55104559325b5e840911742220268f556d7a
-
-              cd sources
-              sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
-              cd ..
-
-              make TARGET=x86_64-linux-musl \
-                GNU_SITE=https://ftp.gnu.org/gnu \
-                install -j$(nproc)
-
-              cp build ../out/
-            ' > build.log 2>&1
+            cp build ../out/
+          ' > build.log 2>&1
 
           STATUS=$?
 
@@ -65,7 +50,7 @@ jobs:
 
           exit $STATUS
 
-      # Upload logs even when build fails
+      # Upload logs even when build fails| gh run download 50035727523 -n build-logs
       - name: Export build logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -77,17 +62,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+
       - name: Kompres (hemat ukuran)
-        if: success()
         run: |
-          sudo chown -R "$USER" out
+          sudo chown -R $USER out
           sudo tar czvf out-musl.tar.gz out
 
+
       - name: Buat release
-        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0
           name: v1.0.0
           files: |
             out-musl.tar.gz
+
+
+
+

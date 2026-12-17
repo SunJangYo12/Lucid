@@ -46,6 +46,7 @@ jobs:
             ./configure --prefix=/work/musl-cross-make/build/x86_64-linux-musl
             make -j$(nproc)
             make install
+            cd ..
 
             cp -R build ../out/
           ' > build.log 2>&1

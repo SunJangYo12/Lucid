@@ -76,7 +76,7 @@ jobs:
       - name: Kompres (hemat ukuran)
         run: |
           sudo chown -R $USER out
-          sudo tar czvf out-musl.tar.gz out
+          sudo tar czvf out-musl-patch.tar.gz out
 
 
       - name: Buat release
@@ -85,7 +85,7 @@ jobs:
           tag_name: v1.0.0
           name: v1.0.0
           files: |
-            out-musl.tar.gz
+            out-musl-patch.tar.gz
 
 
 

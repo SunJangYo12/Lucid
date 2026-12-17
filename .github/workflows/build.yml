@@ -38,7 +38,7 @@ jobs:
             cd ..
             make TARGET=x86_64-linux-musl GNU_SITE=https://ftp.gnu.org/gnu install -j$(nproc)
 
-            cp build ../out/
+            cp -R build ../out/
           ' > build.log 2>&1
 
           STATUS=$?

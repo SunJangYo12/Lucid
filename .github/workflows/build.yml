@@ -33,7 +33,7 @@ jobs:
             mkdir sources
             cp ../vendor/config.sub sources
             cd sources
-            wget -c https://musl.libc.org/releases/musl-1.2.4.tar.gz -O musl-1.2.4.tar.gz
+            wget -4 -c https://musl.libc.org/releases/musl-1.2.4.tar.gz -O musl-1.2.4.tar.gz
             sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
             cd ..
             make TARGET=x86_64-linux-musl GNU_SITE=https://ftp.gnu.org/gnu install -j$(nproc)

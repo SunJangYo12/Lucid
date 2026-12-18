@@ -32,8 +32,8 @@ jobs:
             git checkout 26bb55104559325b5e840911742220268f556d7a
             mkdir sources
             cp ../vendor/config.sub sources
-            cd sources
             cp ../archive/musl-1.2.4.tar.gz sources
+            cd sources
             sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
             cd ..
             make TARGET=x86_64-linux-musl GNU_SITE=https://ftp.gnu.org/gnu install -j$(nproc)

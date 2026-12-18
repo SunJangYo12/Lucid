@@ -36,57 +36,43 @@ jobs:
             cd sources
             sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
             cd ..
-            make TARGET=x86_64-linux-musl GNU_SITE=https://ftp.gnu.org/gnu install -j$(nproc)
 
-            # apply patch
+
+            make TARGET=x86_64-linux-musl \
+              GNU_SITE=https://ftp.gnu.org/gnu \
+              OUTPUT=/work/output \
+              install -j$(nproc)
+
+            echo "=== Installed toolchain ==="
+            ls -lah /work/output/bin/
+
+            test -x /work/output/bin/x86_64-linux-musl-gcc
+            test -x /work/output/bin/x86_64-linux-musl-g++
+
+            /work/output/bin/x86_64-linux-musl-gcc --version
+            /work/output/bin/x86_64-linux-musl-g++ --version
+
             patch -p0 < ../patches/musl.patch
 
-            # reconfigure
             cd musl-1.2.4
-            ./configure --prefix=/work/musl-cross-make/build/x86_64-linux-musl
+            ./configure --prefix=/work/output/x86_64-linux-musl
             make -j$(nproc)
             make install
-            cd ..
-
-            cp -R build ../out/
-          ' > build.log 2>&1
-
-          STATUS=$?
-
-          tail -n 100 build.log > build-last.log
-
-          echo "Build exit status: $STATUS"
-          echo "========== LAST 100 LINES =========="
-          cat build-last.log
-
-          exit $STATUS
-
-      # Upload logs even when build fails| gh run download 50035727523 -n build-logs
-      - name: Export build logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            build.log
-            build-last.log
-          if-no-files-found: warn
-          retention-days: 7
+          '
 
 
-      - name: Kompres (hemat ukuran)
+      - name: Archive toolchain
         run: |
-          sudo chown -R $USER out
-          sudo tar czvf out-musl-patch.tar.gz out
+          tar czf musl-toolchain.tar.gz output
 
 
       - name: Buat release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: v1.0.0
+          tag_name: v1.0.1
+          name: v1.0.1
           files: |
-            out-musl-patch.tar.gz
+            musl-toolchain.tar.gz
 
 
 

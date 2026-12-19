@@ -304,7 +304,7 @@ impl LucidContext {
         };
 
         // Get save area size
-        let save_size: usize = match save_inst {
+        /*let save_size: usize = match save_inst {
             SaveInst::NoSave => 0,
             _ => calc_save_size(),
         };
@@ -314,6 +314,18 @@ impl LucidContext {
             (unsafe { _xgetbv(0) }) as usize
         } else {
             0_usize
+        };*/
+        // Ukuran area save: cpuid leaf 0xD hanya valid untuk XSAVE
+        let save_size: usize = match save_inst {
+            SaveInst::NoSave   => 0,
+            SaveInst::FxSave64 => PAGE_SIZE,          // fxsave = 512 byte, bulatkan 1 halaman
+            SaveInst::XSave64  => calc_save_size(),
+        };
+
+        // xgetbv hanya aman dipanggil kalau XSAVE ada
+        let xcr0 = match save_inst {
+            SaveInst::XSave64 => (unsafe { _xgetbv(0) }) as usize,
+            _ => 0_usize,
         };
 
         // If we have to save, let's map some memory to save the extended

@@ -1,0 +1,79 @@
+name: Build Linux container
+
+on:
+  push:
+    branches: [target-toy]
+  pull_request:
+    branches: [target-toy]
+
+permissions:
+  contents: write   # wajib untuk membuat release
+
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build di ubuntu:22.04
+        run: |
+          mkdir -p out
+          set +e
+
+          docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git autoconf automake libtool pkg-config gawk xz-utils wget
+
+            # ... langkah build kernel kamu di sini ...
+            git clone https://github.com/richfelker/musl-cross-make.git
+            cd musl-cross-make
+            git checkout 26bb55104559325b5e840911742220268f556d7a
+            mkdir sources
+            cp ../vendor/config.sub sources
+            cp ../archive-musl/musl-1.2.4.tar.gz sources
+            cd sources
+            sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
+            cd ..
+
+
+            make TARGET=x86_64-linux-musl \
+              GNU_SITE=https://ftp.gnu.org/gnu \
+              OUTPUT=/work/output \
+              install -j$(nproc)
+
+            echo "=== Installed toolchain ==="
+            ls -lah /work/output/bin/
+
+            test -x /work/output/bin/x86_64-linux-musl-gcc
+            test -x /work/output/bin/x86_64-linux-musl-g++
+
+            /work/output/bin/x86_64-linux-musl-gcc --version
+            /work/output/bin/x86_64-linux-musl-g++ --version
+
+            patch -p0 < ../patches/musl.patch
+
+            cd musl-1.2.4
+            ./configure --prefix=/work/output/x86_64-linux-musl
+            make -j$(nproc)
+            make install
+          '
+
+
+      - name: Archive toolchain
+        run: |
+          tar czf musl-toolchain.tar.gz output
+
+
+      - name: Buat release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: toolchain-toy
+          name: v1.0.0
+          files: |
+            musl-toolchain.tar.gz
+
+
+
+

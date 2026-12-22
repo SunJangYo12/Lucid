@@ -174,15 +174,15 @@ pub struct RegisterBank {
     r15:        usize,
 }
 
-// Execution context that is passed between Lucid and Bochs that tracks
-// all of the mutable state information we need to do context-switching
+// Konteks eksekusi yang diteruskan antara Lucid dan Bochs yang melacak
+// semua informasi status yang dapat diubah yang kita perlukan untuk melakukan peralihan konteks
 #[repr(C)]
 #[derive(Clone)]
 pub struct LucidContext {
-    pub context_switch: usize,  // Address of context_switch()
-    mode: ExecMode,             // Our current mode of execution
-    lucid_regs: RegisterBank,   // Holds Lucid register state for GPRs
-    bochs_regs: RegisterBank,   // Holds Bochs register state for GRPs
+    pub context_switch: usize,  // 0x00 => Address of context_switch()
+    mode: ExecMode,             // 0x08 => Our current mode of execution
+    lucid_regs: RegisterBank,   // 0x10 => Holds Lucid register state for GPRs
+    bochs_regs: RegisterBank,   // 0x90 => Holds Bochs register state for GRPs
     pub fault: Fault,           // Current fault code if there is one
     exit_reason: VmExit,        // Why we're context switching
     lucid_syscall: usize,       // Address of lucid_syscall()
@@ -291,10 +291,10 @@ impl LucidContext {
         unsafe { &mut (*context).bochs_regs }
     }
 
-    // Only ever called from main.rs, so return LucidErr at that level not Fault
+    // Hanya pernah dipanggil dari main.rs, jadi kembalikan LucidErr di level itu, bukan Fault
     pub fn new(entry: usize, rsp: usize) -> Result<Self, LucidErr> {
-        // Check for what kind of features are supported we check from most 
-        // advanced to least
+        // Periksa jenis fitur apa yang didukung, kami memeriksa dari yang paling 
+        // paling canggih hingga paling rendah
         let save_inst = if std::is_x86_feature_detected!("xsave") {
             SaveInst::XSave64
         } else if std::is_x86_feature_detected!("fxsr") {
@@ -309,7 +309,7 @@ impl LucidContext {
             _ => calc_save_size(),
         };
 
-        // If we have a save_size, we need to capture XCR0's value
+        // Jika kita memiliki save_size, kita perlu menangkap nilai XCR0
         let xcr0 = if save_size != 0 {
             (unsafe { _xgetbv(0) }) as usize
         } else {
@@ -328,8 +328,8 @@ impl LucidContext {
             _ => 0_usize,
         };
 
-        // If we have to save, let's map some memory to save the extended
-        // state for the fuzzer and Bochs
+        // Jika kita harus menyimpan, mari kita petakan sejumlah memori untuk menyimpan
+        // status untuk fuzzer dan Bochs
         let (lucid_save_area, bochs_save_area) = match save_inst {
             SaveInst::NoSave => (0, 0),
             _ => map_save_areas(save_size)?,
@@ -339,8 +339,8 @@ impl LucidContext {
         let lucid_regs = RegisterBank::default();
         let bochs_regs = RegisterBank::default();
 
-        // We can only initialize an execution context from Lucid, so this is
-        // self-explanatory
+        // Kita hanya dapat menginisialisasi konteks eksekusi dari Lucid, jadi ini
+        // sudah jelas
         let mode = ExecMode::Lucid;
 
         // We don't start with an exit reason, that needs to be set by caller
@@ -503,23 +503,23 @@ fn map_save_areas(size: usize) -> Result<(usize, usize), LucidErr> {
     Ok(ret_addrs)
 }
 
-// Standalone function to literally jump to Bochs entry and provide the stack
-// address to Bochs
+// Fungsi mandiri untuk benar-benar melompat ke entri Bochs dan menyediakan alamat
+// stack ke Bochs
 fn jump_to_bochs(context: *mut LucidContext) {
-    // RDX: we have to clear this register as the ABI specifies that exit
-    // hooks are set when rdx is non-null at program start
+    // RDX: kita harus membersihkan register ini karena ABI menetapkan bahwa hook
+    // hook diatur ketika rdx bukan nol pada saat program dimulai
     //
-    // RAX: arbitrarily used as a jump target to the program entry
+    // RAX: digunakan secara sewenang-wenang sebagai target lompatan ke entri program
     //
-    // RSP: Rust does not allow you to use 'rsp' explicitly with in(), so we
-    // have to manually set it with a `mov`
+    // RSP: Rust tidak mengizinkan Anda menggunakan 'rsp' secara eksplisit dengan in(), jadi kami
+    // harus mengaturnya secara manual dengan 'mov'
     //
-    // R15: holds a pointer to the execution context, if this value is non-
-    // null, then Bochs learns at start time that it is running under Lucid
+    // R15: menyimpan penunjuk ke konteks eksekusi, jika nilai ini bukan
+    // nol, maka Bochs mengetahui pada saat mulai bahwa Bochs sedang berjalan di bawah Lucid
     //
-    // We don't really care about execution order as long as we specify clobbers
-    // with out/lateout, that way the compiler doesn't allocate a register we 
-    // then immediately clobber
+    // Kita tidak terlalu peduli dengan urutan eksekusi selama kita menentukan clobber
+    // dengan out/lateout, dengan begitu kompiler tidak mengalokasikan register yang 
+    // kemudian segera ditimpa
     unsafe {
         asm!(
             "xor rdx, rdx",
@@ -536,9 +536,9 @@ fn jump_to_bochs(context: *mut LucidContext) {
     }
 }
 
-// This is where the actual logic is for handling the Bochs exit, we have to 
-// use no_mangle here so that we can call it from the assembly blob. We need
-// to see why we've exited and dispatch to the appropriate function
+// Di sinilah logika sebenarnya untuk menangani keluar dari Bochs, kita harus 
+// menggunakan no_mangle di sini agar kita dapat memanggilnya dari blob assembly. Kita perlu
+// untuk melihat mengapa kita keluar dan mengirim ke fungsi yang sesuai
 #[no_mangle]
 fn switch_handler(context: *mut LucidContext) {
     // We have to make sure this bad boy isn't NULL 
@@ -546,14 +546,18 @@ fn switch_handler(context: *mut LucidContext) {
         fault_handler(context, Fault::NullContext);
     }
 
-    // Ensure that we have our magic value intact, if this is wrong, then we 
-    // are in some kind of really bad state and just need to die
+    // Pastikan nilai ajaib kita tetap utuh, jika ini salah, maka kita 
+    // berada dalam kondisi yang sangat buruk dan hanya perlu dihentikan
     let magic = LucidContext::get_magic(context);
     if magic != CTX_MAGIC {
         fault_handler(context, Fault::BadMagic);
     }
 
-    // Before we do anything else, save the extended state
+    // Sebelum kita melakukan hal lain, simpan status yang diperluas
+    // Extended state mencakup keadaan FPU dan register SIMD, bukan hanya GPR
+    // seperti rax dan rbx.
+    // Mengapa perlu disimpan? karena Lucid dan Bochs berjalan bergantian dan harus
+    // memiliki state CPU masing-masing.
     let save_inst = LucidContext::get_save_inst(context);
     if save_inst.is_err() {
         fault_handler(context, Fault::BadSaveInstruction);
@@ -561,6 +565,9 @@ fn switch_handler(context: *mut LucidContext) {
     let save_inst = save_inst.unwrap();
 
     // Get the save area
+    // Pemilihan area penyimpanan mengikuti mode eksekusi saat ini misal mode lucid/bochs
+    // Pemeriksaan %64 memastikan alamat save area memenuhi alignment 64byte yang diperlukan
+    // oleh instruksi XSAVE.
     let save_area = LucidContext::get_save_area(context);
     if save_area == 0 || save_area % 64 != 0 {
         fault_handler(context, Fault::BadSaveArea);
@@ -588,12 +595,16 @@ fn switch_handler(context: *mut LucidContext) {
     }
 
     // Try to get the VmExit reason 
+    // Membaca alasan context switch
+    // sekarang handler membaca exit_reason.
     let exit_reason = LucidContext::get_exit_reason(context);
     if exit_reason.is_err() {
         fault_handler(context, Fault::BadExitReason);
     }
     let exit_reason = exit_reason.unwrap();
     
+
+    // Menentukan tindakan berdasarkan mode
     // Handle Lucid context switches here
     if LucidContext::is_lucid_mode(context) {
         match exit_reason {
@@ -606,17 +617,23 @@ fn switch_handler(context: *mut LucidContext) {
             }
         }
     }
-
     // Handle Bochs context switches here
     else if LucidContext::is_bochs_mode(context) {
         fault_handler(context, Fault::BadBochsExit);
     }
-
     // Should never reach this, right?
     else {
         fault_handler(context, Fault::BadExecMode);
     }
 
+    // Mengembalikan extended state
+    // ini digunakan untuk mengembalikan extended state dari save area
+    // Tetapi ada hal penting dalam alur aktual:
+    //      - pada jalur StartBochs, `jump_to_bochs()` melakukan `jmp rax`, sehingga
+    //        tidak kembali ke kode setelah pemanggilan tersebut.
+    //      - pada jalur `fault_handler()` memanggil `restore_lucid_execution()`, yang
+    //        memulihkan state lucid dan kembali melalui assembly.
+    // Jadi jangan menganggap blok restore di akhir selalui dijalankan
     // Restore extended state, determine restore logic
     match save_inst {
         SaveInst::XSave64 => {
@@ -634,42 +651,51 @@ fn switch_handler(context: *mut LucidContext) {
     }
 }
 
-// This is our context_switch function, this stub is meant to save as much state
-// as necessary before we can start calling regular Rust functions, right now it
-// saves the CPU flags and the GPRs before calling int `switch_handler`.
+// Ini adalah fungsi context_switch kita, stub ini dimaksudkan untuk menyimpan sebanyak mungkin status
+// sebanyak yang diperlukan sebelum kita dapat mulai memanggil fungsi Rust biasa, saat ini fungsi ini
+// menyimpan flag CPU dan GPR sebelum memanggil int `switch_handler`.
 extern "C" { fn context_switch(); }
 global_asm!(
     ".global context_switch",
     "context_switch:",
 
-    // Save the CPU flags before we do any operations
-    "pushfq",
+    // Simpan penanda/flags CPU sebelum kita melakukan operasi apa pun
+    "pushfq",       // Simpan CPU flags(RFLAGS) ke stack
 
-    // Save registers we use for scratch
-    "push r14",
-    "push r13",
+    // Simpan register yang kita gunakan untuk scratch
+    // kenapa r13 dan r14 disimpan? karena keduanya akan dipakai sebagai register
+    // sementara untuk mengakses struktur LucidContext dan menyimpan register lainya.
+    "push r14",     // Simpan nilai asli r14
+    "push r13",     // Simpan nilai asli r13
 
-    // Determine what execution mode we're in
+    // Tentukan mode eksekusi yang sedang kita gunakan
+    // menentukan register bank yang digunakan
+    // r15 berisi pointer ke LucidContext
     "mov r14, r15",
-    "add r14, 0x8",     // mode is at offset 0x8 from base
-    "mov r14, [r14]",
-    "cmp r14d, 0x0",
-    "je save_bochs",
+    "add r14, 0x8",     // mode is at offset 0x8 from base, mengarah ke field mode
+    "mov r14, [r14]",   // membaca nilai mode
+    "cmp r14d, 0x0",    // memeriksa apakah mode bernilai 0
+    "je save_bochs",    // melompat jika mode adalah bochs
 
-    // We're in Lucid mode so save Lucid GPRs
+    // We're in Lucid mode=1 so save Lucid GPRs
     "save_lucid: ",
     "mov r14, r15",
     "add r14, 0x10",    // lucid_regs is at offset 0x10 from base
     "jmp save_gprs",             
 
-    // We're in Bochs mode so save Bochs GPRs
+    // We're in Bochs mode=0 so save Bochs GPRs
     "save_bochs: ",
     "mov r14, r15",
     "add r14, 0x90",    // bochs_regs is at offset 0x90 from base
     "jmp save_gprs",
+    // dengan demikian, r14 sekarang merujuk ke register bank yang akan menerima
+    // hasil penyimpanan
+
+
 
     // Save the GPRS to memory
     "save_gprs: ",
+    // Menyimpan nilai register CPU ke dalam RegisterBank
     "mov [r14 + 0x0], rax",
     "mov [r14 + 0x8], rbx",
     "mov [r14 + 0x10], rcx",
@@ -677,9 +703,22 @@ global_asm!(
     "mov [r14 + 0x20], rsi",
     "mov [r14 + 0x28], rdi",
     "mov [r14 + 0x30], rbp",
+
+    // ini menyimpan nilai rsp asli
+    // mengapa ditambah 0x18?
+    // karena sebelumnya ada tiga oprasi push
+    //      pushfq = 8byte
+    //      push r14 = 8byte
+    //      push r13 = 8byte
+    //      total 24byte atau 0x18
+    // jadi rsp dikembalikan ke nilai sebelum ketiga oprasi push tersebut
     "mov r13, rsp",             // Get the current RSP value
     "add r13, 0x18",            // Recover original RSP after pushfq, push, push
     "mov [r14 + 0x38], r13",    // Save original RSP value in bank
+
+    // r13 dan r14 yang asli diambil kembali dari stack
+    // lalu nilainya disimpan ke register bank
+    // hasil akhirnya: GPR dari rax sampi r15 tersimpan dimemori
     "mov [r14 + 0x40], r8",
     "mov [r14 + 0x48], r9",
     "mov [r14 + 0x50], r10",
@@ -691,9 +730,15 @@ global_asm!(
     "mov [r14 + 0x70], r13",    // Save original R14 value to register bank
     "mov [r14 + 0x78], r15",
 
+
+    // Memanggil fungsi Rust switch_handler()
+    // bagian ini mempersiapkan pemanggilan fungsi Rust
+    // pada ABI system v amd64, argumen pertama fungsi di berikan melalui rdi
+    // artinya switch_handler(context).
+    // Kemudian assembly memastikan alignment stack 16byte sebelum call
+    // disinilah eksekusi masuk ke fungsi rust switch_handler()
     // Set up the context function argument for the exit handler
     "mov rdi, r15",
-
     // We're ready to call a function now since we've saved all of our registers
     // but we need to make sure RSP is 16-byte aligned before the call
     "test rsp, 0xF",
@@ -702,10 +747,22 @@ global_asm!(
 
     "aligned: ",
     "call switch_handler",
-    
+
+
+    // Mengembalikan registr jika handler kembali
+    // Tujuanya adalah mengembalikan flags dan GPR dari register bank ke CPU
+    // kemudian kembali ke pemanggil context_switch().
+    // Namun ada hal penting dalam alur awal lucid:
+    //      switch_handler() akan memanggil jump_to_bochs() ketika
+    //      exit_reason == VmExit::StartBochs.
+    // fungsi tersebut menggunakan
+    //      jmp rax
+    // jmp langsung memindahkan eksekusi ke entrypoint bochs. ia tidak kembali ke
+    // instruksi setelah call switch_handler.
+    // artinya, pada jalur awal menjalankan bochs bagian restore register dan ret di
+    // context_switch tidak dilalui.
     // Restore the flags
     "popfq",
-
     // Restore the GPRS
     "mov rax, [r14 + 0x0]",
     "mov rbx, [r14 + 0x8]",
@@ -825,11 +882,11 @@ fn restore_lucid_execution(contextp: *mut LucidContext) {
 // Called from main.rs
 #[inline(never)]
 pub fn start_bochs(context: &mut LucidContext) {
-    // Set the execution mode and the reason why we're exiting the Lucid VM
+    // Atur mode eksekusi dan alasan mengapa kita keluar dari Lucid VM
     context.mode = ExecMode::Lucid;
     context.exit_reason = VmExit::StartBochs;
 
-    // Set up the calling convention and then start Bochs by context switching
+    // Siapkan konvensi pemanggilan, lalu mulai Bochs dengan peralihan konteks
     unsafe {
         asm!(
             "push r15", // Callee-saved register we have to preserve
@@ -838,5 +895,7 @@ pub fn start_bochs(context: &mut LucidContext) {
             "pop r15",  // Restore callee-saved register
             in(reg) context as *mut LucidContext,
         );
+        //qword ptr [r15] adalah awal struktur LucidContext alias alamat fungsi context_switch
+
     }
 }

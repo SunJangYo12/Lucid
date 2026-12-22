@@ -459,8 +459,8 @@ pub fn load_bochs(bochs_image: String) -> Result<Bochs, LucidErr> {
     // Parse ELF 
     let elf = parse_elf(&data)?;
 
-    // We need to iterate through all of the loadable program headers and 
-    // determine the size of the address range we need
+    // Kita perlu melakukan iterasi melalui semua header program yang dapat dimuat dan 
+    // menentukan ukuran rentang alamat yang kita butuhkan
     let mut mapping_size: usize = 0;
     for ph in elf.program_headers.iter() {
         if ph.is_load() {
@@ -469,7 +469,7 @@ pub fn load_bochs(bochs_image: String) -> Result<Bochs, LucidErr> {
         }
     }
 
-    // Round the mapping up to a page
+    // Bulatkan the mapping up to a page
     if mapping_size % PAGE_SIZE > 0 {
         mapping_size += PAGE_SIZE - (mapping_size % PAGE_SIZE);
     }
@@ -477,7 +477,7 @@ pub fn load_bochs(bochs_image: String) -> Result<Bochs, LucidErr> {
     // Get an initial `mmap()` of the range
     let bochs_addr = initial_mmap(mapping_size)?;
 
-    // Load the segments with their permissions and their binary data
+    // Muat segmen dengan izin dan data biner mereka
     load_segments(bochs_addr, &elf)?;
 
     // Create a stack in memory for Bochs

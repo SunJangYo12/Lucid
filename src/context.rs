@@ -437,8 +437,10 @@ impl LucidContext {
         // Get save area size
         let save_size: usize = match save_inst {
             SaveInst::NoSave => 0,
-            _ => calc_save_size(),
+            SaveInst::FxSave64 => PAGE_SIZE, // fxsave selalu 512 byte, dibulatkan 1 halaman
+            SaveInst::XSave64 => calc_save_size(),
         };
+
 
         // If we have to save, let's map some memory to save the extended
         // state for the fuzzer and Bochs

@@ -1,0 +1,94 @@
+name: Build Linux container
+
+on:
+  push:
+    branches: [snapshot-dirty-8]
+  pull_request:
+    branches: [snapshot-dirty-8]
+
+permissions:
+  contents: write   # wajib untuk membuat release
+
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build di ubuntu:22.04
+        run: |
+          mkdir -p out
+          set +e
+
+          docker run --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash -euxc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git autoconf automake libtool pkg-config gawk xz-utils wget
+
+            # ... langkah build kernel kamu di sini ...
+            git clone https://github.com/richfelker/musl-cross-make.git
+            cd musl-cross-make
+            git checkout 26bb55104559325b5e840911742220268f556d7a
+            mkdir sources
+            cp ../vendor/config.sub sources
+            cp ../archive/musl-1.2.4.tar.gz sources
+            cd sources
+            sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
+            cd ..
+
+
+            make TARGET=x86_64-linux-musl \
+              GNU_SITE=https://ftp.gnu.org/gnu \
+              OUTPUT=/work/output \
+              install -j$(nproc)
+
+            echo "=== Installed toolchain ==="
+            ls -lah /work/output/bin/
+
+            test -x /work/output/bin/x86_64-linux-musl-gcc
+            test -x /work/output/bin/x86_64-linux-musl-g++
+
+            /work/output/bin/x86_64-linux-musl-gcc --version
+            /work/output/bin/x86_64-linux-musl-g++ --version
+
+            patch -p0 < ../patches/musl.patch
+
+            cd musl-1.2.4
+            ./configure --prefix=/work/output/x86_64-linux-musl
+            make -j$(nproc)
+            make install
+
+            echo "=== Clone bochs ==="
+            git clone https://github.com/bochs-emu/Bochs.git
+            cd Bochs
+            git checkout a9d2e8f41990c05db4a1a2f52383fc7ae51d819b
+            patch -p0 < ../../patches/bochs.patch
+            cd ..
+
+            cd Bochs/bochs
+            echo "=== Build bochs ==="
+            bash ../../../bochs_configs/lucid_bochs.conf
+            mv bochs /work/output/bochs-snapdirty
+
+            #echo "=== Build bochs GUI ==="
+            #bash ../../../bochs_configs/native_gui_bochs.conf
+          '
+
+
+      - name: Archive toolchain
+        run: |
+          tar czf lucid_bochs.tar.gz output/bochs-snapdirty
+
+
+      - name: Buat release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lucid_bochs_snapdirty
+          name: lucid_bochs_snapdirty
+          files: |
+            lucid_bochs.tar.gz
+
+
+
+

@@ -33,6 +33,7 @@ jobs:
             mkdir sources
             cp ../archive/musl-1.2.4.tar.gz sources
 
+
             make TARGET=x86_64-linux-musl \
               GNU_SITE=https://ftp.gnu.org/gnu \
               OUTPUT=/work/output \

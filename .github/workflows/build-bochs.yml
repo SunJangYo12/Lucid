@@ -30,13 +30,6 @@ jobs:
             git clone https://github.com/richfelker/musl-cross-make.git
             cd musl-cross-make
             git checkout 26bb55104559325b5e840911742220268f556d7a
-            mkdir sources
-            cp ../vendor/config.sub sources
-            cp ../archive/musl-1.2.4.tar.gz sources
-            cd sources
-            sha1sum -c ../hashes/config.sub.3d5db9ebe860.sha1
-            cd ..
-
 
             make TARGET=x86_64-linux-musl \
               GNU_SITE=https://ftp.gnu.org/gnu \
@@ -58,6 +51,7 @@ jobs:
             ./configure --prefix=/work/output/x86_64-linux-musl
             make -j$(nproc)
             make install
+            cd ..
 
             echo "=== Clone bochs ==="
             git clone https://github.com/bochs-emu/Bochs.git

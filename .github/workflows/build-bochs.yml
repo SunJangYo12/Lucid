@@ -30,6 +30,8 @@ jobs:
             git clone https://github.com/richfelker/musl-cross-make.git
             cd musl-cross-make
             git checkout 26bb55104559325b5e840911742220268f556d7a
+            mkdir sources
+            cp ../archive/musl-1.2.4.tar.gz sources
 
             make TARGET=x86_64-linux-musl \
               GNU_SITE=https://ftp.gnu.org/gnu \

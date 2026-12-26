@@ -35,7 +35,6 @@ jobs:
 
 
             make TARGET=x86_64-linux-musl \
-              GNU_SITE=https://ftp.gnu.org/gnu \
               OUTPUT=/work/output \
               install -j$(nproc)
 

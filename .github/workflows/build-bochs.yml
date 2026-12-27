@@ -31,6 +31,8 @@ jobs:
             cd musl-cross-make
             git checkout 26bb55104559325b5e840911742220268f556d7a
             mkdir sources
+            ls -l
+            ls -l ..
             cp ../archive/musl-1.2.4.tar.gz sources
 
 

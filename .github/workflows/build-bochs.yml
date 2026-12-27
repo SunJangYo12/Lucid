@@ -54,18 +54,17 @@ jobs:
             ./configure --prefix=/work/output/x86_64-linux-musl
             make -j$(nproc)
             make install
-            cd ..
+            cd ../..
 
-            echo "=== Clone bochs ==="
+            echo "=== Build bochs ==="
             git clone https://github.com/bochs-emu/Bochs.git
             cd Bochs
             git checkout a9d2e8f41990c05db4a1a2f52383fc7ae51d819b
-            patch -p0 < ../../patches/bochs.patch
-            cd ..
+            patch -p0 < ../patches/bochs.patch
 
-            cd Bochs/bochs
-            echo "=== Build bochs ==="
-            bash ../../../bochs_configs/lucid_bochs.conf
+            cd bochs
+            cp ../../bochs_configs/lucid_bochs.conf .
+            bash lucid_bochs.conf
             mv bochs /work/output/bochs-snapdirty
 
             #echo "=== Build bochs GUI ==="

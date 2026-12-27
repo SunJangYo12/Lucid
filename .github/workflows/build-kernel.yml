@@ -1,0 +1,275 @@
+name: Build Linux toy target (custom syscall, QEMU + GDB)
+
+on:
+  push:
+    branches: [redquen-6]
+  pull_request:
+    branches: [redquen-6]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # wajib untuk membuat release
+
+env:
+  KERNEL_VERSION: "6.0.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tulis skrip build
+        run: |
+          mkdir -p ci out
+          cat > ci/harness.c <<'HARNESS'
+          #include <stdio.h>
+          #include <sys/syscall.h>
+          #include <string.h>
+
+          #define __NR_fuzzme 451
+          #define LUCID_SIGNATURE { 0x13, 0x37, 0x13, 0x37, 0x13, 0x37, 0x13, 0x37, \
+                                    0x13, 0x38, 0x13, 0x38, 0x13, 0x38, 0x13, 0x38 }
+          #define MAX_INPUT_SIZE 1024UL
+
+          struct fuzz_input {
+              unsigned char signature[16];
+              size_t input_len;
+              char input[MAX_INPUT_SIZE];
+          };
+
+          int main(int argc, char *argv[])
+          {
+              struct fuzz_input fi = {
+                  .signature = LUCID_SIGNATURE,
+                  .input_len = 8,
+              };
+              memset(&fi.input[0], 'A', 8);
+
+              // opsional: "harness fuzzme" mengirim teks itu (memicu crash)
+              if (argc > 1) {
+                  fi.input_len = strnlen(argv[1], MAX_INPUT_SIZE);
+                  memcpy(fi.input, argv[1], fi.input_len);
+              }
+
+              // Create snapshot
+              asm volatile("xchgw %dx, %dx");
+
+              // Call syscall we're fuzzing
+              long ret = syscall(__NR_fuzzme, fi.input, *(size_t *)&fi.input_len);
+
+              // Restore snapshot
+              asm volatile("xchgw %bx, %bx");
+
+              if (ret != 0) {
+                  perror("Syscall failed");
+              } else {
+                  printf("Syscall success\n");
+              }
+
+              return 0;
+          }
+          HARNESS
+
+          cat > ci/build.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          cd /work
+
+          apt-get update
+          apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+              libncurses-dev dwarves rsync cpio wget curl busybox-static \
+              xz-utils xz-utils grub-pc-bin grub-common xorriso mtools
+
+          # ---------- 1. Source kernel ----------
+          wget -q "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
+          mkdir -p linux
+          tar xf "linux-${KERNEL_VERSION}.tar.xz" -C linux --strip-components=1
+
+
+          # ---------- 2. Tambah syscall fuzzme (nomor 451) ----------
+          cd linux
+          cat >> kernel/sys.c <<'EOS'
+
+          // Crash the kernel
+          noinline void __crash(void)
+          {
+              asm volatile("xchgw %sp, %sp");
+              *(int *)0 = 0;
+          }
+          // Check to see if the input matches our criteria
+          noinline void inspect_input(char *input, size_t data_len) {
+              // Make sure we have enough data
+              if (data_len < 6)
+                return;
+
+              if (input[0] == 'f')
+                if (input[1] == 'u')
+                  if (input[2] == 'z')
+                    if (input[3] == 'z')
+                      if (input[4] == 'm')
+                        if (input[5] == 'e')
+                          __crash();
+              return;
+          }
+
+          SYSCALL_DEFINE2(fuzzme, void __user *, data, size_t, data_len)
+          {
+            char kernel_copy[1024] = { 0 };
+            printk("Inside fuzzme syscall\n");
+
+            // Make sure we don't overflow stack buffer
+            if (data_len > 1024)
+                data_len = 1024;
+
+            // Copy the user data over
+            if (copy_from_user(kernel_copy, data, data_len))
+            {
+                return -EFAULT;
+            }
+
+            // Inspect contents to try and crash
+            inspect_input(kernel_copy, data_len);
+            return 0;
+          }
+          EOS
+
+          # tabel syscall x86_64: sisipkan setelah entri 450
+          awk '{print} /^450[ \t]/{printf "451\tcommon\tfuzzme\t\tsys_fuzzme\n"}' \
+              arch/x86/entry/syscalls/syscall_64.tbl > /tmp/tbl
+          cp /tmp/tbl arch/x86/entry/syscalls/syscall_64.tbl
+
+          # prototipe: sebelum #endif terakhir
+          tail -n1 include/linux/syscalls.h | grep -q '^#endif'
+          sed -i '$i asmlinkage long sys_fuzzme(void __user *data, size_t data_len);' \
+              include/linux/syscalls.h
+
+
+          # pastikan patch masuk
+          grep -n fuzzme arch/x86/entry/syscalls/syscall_64.tbl
+          grep -n fuzzme include/linux/syscalls.h kernel/sys.c
+
+          # ---------- 3. Konfigurasi ----------
+          make defconfig
+          scripts/config -e BLK_DEV_INITRD -e DEVTMPFS -e DEVTMPFS_MOUNT \
+                         -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
+                         -e BINFMT_ELF -e BINFMT_SCRIPT -e TMPFS -e PROC_FS -e SYSFS
+          # info debug untuk GDB; KASLR mati agar alamat cocok dengan vmlinux
+          scripts/config -e DEBUG_KERNEL -d DEBUG_INFO_NONE \
+                         -e DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+                         -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT \
+                         -e KALLSYMS_ALL
+          scripts/config -d DEBUG_INFO_BTF -d MODULE_SIG -d RANDOMIZE_BASE -d WERROR
+          make olddefconfig
+          grep -q '^CONFIG_DEBUG_INFO=y' .config
+
+          # ---------- 4. Build ----------
+          make -j"$(nproc)" bzImage
+          cd /work
+
+          # ---------- 5. Harness (statis) ----------
+          gcc -static -O0 ci/harness.c -o harness
+
+          # ---------- 6. Rootfs BusyBox + initramfs ----------
+          rm -rf rootfs && mkdir -p rootfs/{bin,sbin,proc,sys,dev,tmp,usr/bin}
+          cp /bin/busybox rootfs/bin/busybox
+          chroot rootfs /bin/busybox --install -s /bin
+          cp harness rootfs/usr/bin/harness
+
+          cat > rootfs/init <<'EOI'
+          #!/bin/sh
+          mount -t proc none /proc
+          mount -t sysfs none /sys
+          mount -t devtmpfs none /dev
+          exec setsid cttyhack /bin/sh
+          EOI
+          chmod +x rootfs/init
+
+          (cd rootfs && find . | cpio -o -H newc --owner root:root | gzip -9) \
+              > out/initramfs.cpio.gz
+
+          # ---------- ISO (GRUB) ----------
+          mkdir -p iso_files/boot/grub
+          cp linux/arch/x86/boot/bzImage iso_files/boot/bzImage
+          cp out/initramfs.cpio.gz iso_files/boot/initramfs.cpio.gz
+          cat > iso_files/boot/grub/grub.cfg <<'EOG'
+          serial --unit=0 --speed=115200
+          terminal_input serial console
+          terminal_output serial console
+          set default=0
+          set timeout=10
+          menuentry "Lucid Linux" --class os {
+              insmod gzio
+              insmod part_msdos
+              linux /boot/bzImage console=ttyS0 nokaslr
+              initrd /boot/initramfs.cpio.gz
+          }
+          EOG
+          grub-mkrescue -o out/lucid_linux.iso iso_files/
+
+
+          # ---------- 7. Skrip QEMU dan GDB ----------
+          cat > out/run-qemu.sh <<'EOQ'
+          #!/bin/sh
+          # Pakai: ./run-qemu.sh       boot langsung, GDB bisa attach kapan saja
+          #        ./run-qemu.sh -S    CPU berhenti dulu sampai GDB mengirim "continue"
+          # Keluar dari QEMU: Ctrl-A lalu X
+          cd "$(dirname "$0")"
+          exec qemu-system-x86_64 \
+              -m 1G -smp 1 \
+              -kernel bzImage -initrd initramfs.cpio.gz \
+              -append "console=ttyS0 nokaslr" \
+              -nographic -no-reboot \
+              -gdb tcp:127.0.0.1:1234 "$@"
+          EOQ
+          chmod +x out/run-qemu.sh
+
+          cat > out/debug.gdb <<'EOD'
+          # Pakai: gdb -x debug.gdb   (dari folder berisi vmlinux)
+          set pagination off
+          file vmlinux
+          # source kernel (opsional): path saat build adalah /work/linux
+          set substitute-path /work/linux ./linux-6.0.1
+          target remote 127.0.0.1:1234
+          hbreak __x64_sys_fuzzme
+          hbreak inspect_input
+          hbreak __crash
+          continue
+          EOD
+
+          # ---------- 8. Hasil ----------
+          cp linux/arch/x86/boot/bzImage out/bzImage
+          xz -T0 -3 -c linux/vmlinux > out/vmlinux.xz
+          cp linux/kernel/sys.c out/sys.c
+          cp linux/.config out/config
+          cp harness out/harness
+          SCRIPT
+          chmod +x ci/build.sh
+
+      - name: Build di ubuntu:22.04
+        run: |
+          docker run --rm -e KERNEL_VERSION="$KERNEL_VERSION" \
+            -v "$PWD:/work" -w /work ubuntu:22.04 bash /work/ci/build.sh
+
+      - name: Perbaiki kepemilikan file
+        run: sudo chown -R "$USER" out
+
+      - name: Buat release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: linux-test-harness
+          name: linux-test-harness
+          files: |
+            out/bzImage
+            out/initramfs.cpio.gz
+            out/vmlinux.xz
+            out/run-qemu.sh
+            out/debug.gdb
+            out/sys.c
+            out/config
+            out/harness
+            out/lucid_linux.iso
+

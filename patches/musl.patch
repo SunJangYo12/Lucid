@@ -479,3 +479,4 @@
 +						  "d"(a3) : "rcx", "r11", "memory");
 +	return ret;
 +}
+

@@ -2,9 +2,9 @@ name: Build Linux container
 
 on:
   push:
-    branches: [snapshot-dirty-8]
+    branches: [zsnapshot-dirty-8]
   pull_request:
-    branches: [snapshot-dirty-8]
+    branches: [zsnapshot-dirty-8]
 
 permissions:
   contents: write   # wajib untuk membuat release

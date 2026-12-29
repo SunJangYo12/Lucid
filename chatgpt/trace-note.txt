@@ -1,0 +1,34 @@
+Perubahannya sudah saya baca, dan ternyata patch musl ikut berubah. Sekarang saya uji jalan dulu versi `0be3769` dengan toolchain yang di-update.
+
+Dari `ac26111` ke `0be3769` (sampai Juli 2026), perubahan terpentingnya: **musl dan Bochs harus di-build ulang**, CLI berubah, dan ada fitur pencatatan alamat (PC).
+
+**Yang berdampak ke build**
+- `musl.patch` menambah mode `TRACE_COV` dan pointer `lucid_report_pcs`. `bochs.patch` memakainya, jadi toolchain yang saya kirim kemarin perlu di-update dulu:
+  ```
+  ./ganti-musl.sh /path/musl-lucid 0be3769fd56850e47ec0df2954da5921af31d65b
+  ```
+  Setelah itu build ulang `lucid_bochs` dari source Bochs yang bersih dengan patch baru.
+- Ada `Dockerfile` dan `build-bins.sh` yang membangun semuanya sekaligus ke folder `bins/`, termasuk GUI Bochs untuk membuat snapshot.
+- `vendor/config.sub` ditambahkan untuk mengatasi download Savannah yang sering gagal.
+- Binary fuzzer sekarang bernama `lucid-fuzz`, dan Dockerfile memakai Rust 1.97.0.
+
+**CLI**
+- `--bochs-args` dihapus, diganti `--bochs-config bochsrc.txt` dan `--bochs-snapshot-dir DIR` (keduanya wajib).
+- `--skip-dryrun` dibalik jadi `--dryrun`, sehingga defaultnya sekarang tanpa dry-run.
+- Opsi baru: `--mutator toy|netlink`, `--starved-threshold`, `--colorize` (sangat lambat).
+- Interval sync corpus default turun dari 1 jam ke 30 menit.
+
+**Perilaku fuzzing**
+- **TraceCov:** input yang menemukan edge baru diputar ulang untuk mencatat semua PC guest ke `coverage/global.coverage` (deretan u64 little-endian). Bacanya: `od -An -tx8 -w8 -v coverage/global.coverage`. Ini berguna kalau kamu mau alamat di coverage.
+- Kalau hasil putar ulang itu berbeda dari aslinya, muncul error `Coverage trace replay was not deterministic`. Perhatikan ini untuk target yang tidak deterministik, misalnya kernel.
+- Mutator sekarang berbentuk trait, jadi bisa bikin sendiri di `src/mutators/`. Ada mutator `netlink` baru.
+- Redqueen dirombak dan hanya bekerja pada field input yang ditentukan mutator.
+- Input yang cuma menaikkan hit count baru disimpan kalau sudah lama tidak ada edge baru (default 1 jam, lalu memendek sampai 10 menit).
+- Statistik menampilkan iters/s per fuzzer dan jumlah iterasi sejak temuan terakhir.
+
+**Masalah lama yang masih ada**
+- Fault di luar rentang dirty page di `lucid_segv_handler` masih langsung `return`, jadi bisa loop terus.
+- Cek error `rt_sigaction` masih `== -1`, seharusnya `< 0`.
+- `dirty / total` masih membagi jumlah halaman dengan byte, jadi tampil `0.00000%`.
+
+**Hasil uji:** toolchain yang musl-nya sudah di-update berhasil meng-compile `lucid_bochs` static-pie. Uji sekitar 40 detik dengan guest kecil saya mencapai 1,28 juta iterasi, menemukan 1 crash, dan file coverage terisi. Bochs yang saya pakai commit `b4f6a4a8`, bukan `a9d2e8f4` yang dipakai Dockerfile, dan `build-bins.sh` belum saya jalankan.

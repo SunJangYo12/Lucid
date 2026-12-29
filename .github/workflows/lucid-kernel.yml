@@ -32,7 +32,7 @@ jobs:
       - name: Apply lucid_fuzz syscall patch
         run: |
           cd linux
-          git apply --verbose target-linux-netlink/kernel-patch/lucid-fuzz-syscall.patch
+          git apply --verbose ../target-linux-netlink/kernel-patch/lucid-fuzz-syscall.patch
 
       - name: Configure kernel (minimal, UP, netfilter netlink built-in)
         run: |

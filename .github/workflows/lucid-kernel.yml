@@ -54,7 +54,8 @@ jobs:
       - name: Build bzImage
         run: |
           cd linux
-          make -j"$(nproc)" bzImage
+          make -j"$(nproc)" bzImage \
+            -Wno-error=unterminated-string-initialization
 
       - name: Build static harness init
         run: |

@@ -1,0 +1,1 @@
+../target/release/lucid-fuzz --input-max-size 5672 --input-signature 0x13371337133713371338133813381338 --output-dir z --bochs-image emulator/bochs_lucid --bochs-config bochsrc_nogui.txt --bochs-snapshot-dir lucid_snapshot/

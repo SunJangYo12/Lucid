@@ -1,0 +1,1474 @@
+
+Pada commit ini ada satu perubahan yang jauh lebih penting daripada judul commit-nya.
+
+Checkout sebelumnya:
+
+`fe967b8b2025f543ab0bb757f281a55b1964375a`
+
+Checkout sekarang:
+
+`6c3bc525f5d378d86f4696a698e671ad42033c33`
+
+Judul commit-nya memang Updated comments, tetapi diff-nya mencakup 15 file dengan 1.070 penambahan dan 547 penghapusan baris. Perubahan teknis terbesarnya adalah mengganti mekanisme restore snapshot dari seluruh blok memori menjadi selective dirty-page restoration. GitHub +1
+
+Kita bahas dari sudut pandang mekanisme snapshot dan multi-process yang sedang kita pelajari.
+
+### 1\. Perubahan utama: Dirty Page Tracking
+
+Pada commit `fe967b8`, mekanisme restore snapshot masih menggunakan pendekatan berikut:
+
+```rust
+fn restore_memory_block(
+    base: usize,
+    length: usize,
+    fd: i32
+) -> Result<(), LucidErr> {
+
+    let result = unsafe {
+        libc::mmap(
+            base as *mut libc::c_void,
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            fd,
+            0,
+        )
+    };
+
+    // Check result ...
+}
+```
+
+Artinya, setiap kali ingin mengembalikan kondisi Bochs, Lucid memasang kembali seluruh blok memori dari snapshot.
+
+Misalnya:
+
+```text
+Snapshot memory:
+0x70000000 - 0x71000000
+             16 MB
+```
+
+Ketika testcase selesai, seluruh blok tersebut dipulihkan, meskipun testcase hanya mengubah satu halaman berukuran 4 KB.
+
+Pada commit `6c3bc52`, mekanismenya berubah.
+
+Lucid sekarang mencatat halaman mana saja yang berubah selama fuzzing, kemudian hanya mengembalikan halaman tersebut.
+
+GitHub +2
+
+### Perbandingan
+
+Sebelumnya: restore seluruh blok
+
+1
+
+2
+
+3
+
+4
+
+5
+
+6
+
+7
+
+8
+
+9
+
+10
+
+11
+
+12
+
+13
+
+14
+
+15
+
+16
+
+Semua 16 halaman dipulihkan, walaupun hanya satu halaman yang berubah.
+
+Sekarang: restore halaman yang berubah
+
+1
+
+2
+
+3
+
+4
+
+5
+
+6
+
+7
+
+8
+
+9
+
+10
+
+11
+
+12
+
+13
+
+14
+
+15
+
+16
+
+Hanya halaman nomor 6 yang dipulihkan.
+
+Inilah peningkatan performa yang paling penting dari commit ini.
+
+### 2\. Penambahan dirty bitmap
+
+Perubahan pertama bisa dilihat pada `src/snapshot.rs`.
+
+Sekarang struktur `Snapshot` memiliki beberapa field baru:
+
+```rust
+pub struct Snapshot {
+    pub base: usize,
+    pub length: usize,
+    pub regs: RegisterBank,
+
+    mmu: Mmu,
+    _files: FileTable,
+
+    // Dirty page tracking
+    dirty_map: Vec<u8>,
+    pub dirty_map_addr: usize,
+
+    pub dirty_block_start: usize,
+    pub dirty_block_length: usize,
+
+    dirty_reset_list: Vec<(usize, usize)>,
+    reset_io_vecs: Vec<ResetIoVec>,
+
+    data: usize,
+}
+```
+
+Perhatikan:
+
+```rust
+dirty_map: Vec<u8>
+```
+
+Ini adalah bitmap yang digunakan untuk menandai halaman memori yang telah berubah.
+
+Kemudian:
+
+```rust
+dirty_map_addr: usize
+```
+
+Ini menyimpan alamat bitmap agar dapat diakses oleh sisi Bochs.
+
+GitHub +1
+
+### Bagaimana bitmap dibuat?
+
+Lihat constructor:
+
+```rust
+pub fn new(base: usize, length: usize) -> Self {
+
+    let num_pages =
+        (length + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    let bitmap_size =
+        (num_pages + 7) / 8;
+
+    let dirty_map =
+        vec![0u8; bitmap_size];
+
+    let dirty_map_addr =
+        dirty_map.as_ptr() as usize;
+
+    Snapshot {
+        base,
+        length,
+        dirty_map,
+        dirty_map_addr,
+        // ...
+    }
+}
+```
+
+Contoh:
+
+Misalnya blok memori yang perlu disnapshot berukuran 16 MB.
+
+Ukuran halaman:
+
+```text
+PAGE_SIZE = 4096 bytes
+```
+
+Jumlah halaman:
+
+\\frac{16 \\times 1024 \\times 1024}{4096}=4096
+
+Karena satu byte bitmap memiliki 8 bit:
+
+\\frac{4096}{8}=512\\text{ bytes}
+
+Jadi:
+
+```text
+Memory block = 16 MB
+Dirty bitmap = 512 bytes
+```
+
+Setiap bit mewakili satu halaman memori.
+
+Contoh bitmap:
+
+```text
+dirty_map[0] = 00000000
+dirty_map[1] = 00100000
+dirty_map[2] = 00000001
+```
+
+Bit yang bernilai 1 menandakan halaman terkait telah berubah.
+
+### 3\. Snapshot sekarang disimpan melalui /dev/shm
+
+Perubahan berikutnya ada di `save_snapshot_devshm()`.
+
+Sebelumnya Lucid membuat shared memory object menggunakan:
+
+```rust
+shm_open()
+ftruncate()
+write()
+```
+
+Sekarang menggunakan file:
+
+```rust
+const DEVSHM_SNAPSHOT: &str =
+    "/dev/shm/lucid_snapshot";
+```
+
+Kemudian:
+
+```rust
+let mut file = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .create(true)
+    .truncate(true)
+    .open(DEVSHM_SNAPSHOT)?;
+```
+
+Snapshot ditulis:
+
+```rust
+file.write_all(slice)?;
+file.sync_all()?;
+```
+
+Setelah itu file di-unlink:
+
+```rust
+libc::unlink(c_name.as_ptr());
+```
+
+Terakhir, file dimapping:
+
+```rust
+libc::mmap(
+    std::ptr::null_mut(),
+    length,
+    libc::PROT_READ,
+    libc::MAP_PRIVATE,
+    fd,
+    0,
+);
+```
+
+Alamat hasil mapping disimpan di:
+
+```rust
+context.snapshot.data
+```
+
+Jadi sekarang `snapshot.data` menunjuk ke salinan snapshot yang dapat dibaca oleh Lucid.
+
+GitHub +1
+
+### 4\. Memory snapshot dibuat read-only
+
+Setelah snapshot disimpan, Lucid menjalankan:
+
+```rust
+libc::mprotect(
+    context.snapshot.base as *mut libc::c_void,
+    context.snapshot.length,
+    libc::PROT_READ,
+);
+```
+
+Mengapa?
+
+Karena Lucid ingin mengetahui halaman mana yang berubah ketika Bochs menjalankan testcase.
+
+Dengan perlindungan read-only, penulisan ke area tersebut harus ditangani oleh mekanisme dirty-page tracking pada sisi Bochs.
+
+Di sini perlu dibedakan dua hal:
+
+* `snapshot.data`: salinan isi memori awal yang dipakai sebagai sumber restore.
+
+* `snapshot.base`: blok memori Bochs yang menjadi target restore.
+
+Perubahan ini menyiapkan mekanisme selective restore, bukan sekadar membuat backup memori baru.
+
+GitHub +1
+
+### 5\. Bagaimana halaman yang berubah ditemukan?
+
+Fungsi baru:
+
+```rust
+fn walk_dirty_page_map(
+    snapshot: &mut Snapshot
+) -> Vec<usize> {
+
+    let mut dirty_pages = Vec::new();
+
+    for (byte_idx, &byte)
+        in snapshot.dirty_map.iter().enumerate()
+    {
+        if byte == 0 {
+            continue;
+        }
+
+        for bit_idx in 0..8 {
+            if (byte & (1 << bit_idx)) != 0 {
+
+                let page_idx =
+                    byte_idx * 8 + bit_idx;
+
+                let page_addr =
+                    snapshot.dirty_block_start
+                    + page_idx * 4096;
+
+                dirty_pages.push(page_addr);
+            }
+        }
+    }
+
+    snapshot.dirty_map.fill(0);
+
+    dirty_pages
+}
+```
+
+Misalnya:
+
+```text
+dirty_block_start = 0x70000000
+
+dirty_map:
+  byte 0 = 00000000
+  byte 1 = 00100000
+  byte 2 = 00000001
+```
+
+Fungsi tersebut membaca bit yang aktif dan menghitung alamat halaman.
+
+Rumusnya:
+
+page\\_address = base + page\\_index \\times 4096
+
+Hasilnya berupa daftar alamat halaman yang berubah.
+
+Setelah selesai, bitmap dikosongkan agar siap digunakan pada iterasi berikutnya.
+
+GitHub
+
+### 6\. Menggabungkan halaman yang berdekatan
+
+Lucid tidak langsung melakukan satu operasi copy untuk setiap halaman.
+
+Ada fungsi:
+
+```rust
+merge_ranges()
+```
+
+dan:
+
+```rust
+adjust_reset_ranges()
+```
+
+Contohnya, Bochs mengubah halaman:
+
+```text
+0x70000000 - 0x70001000
+0x70001000 - 0x70002000
+0x70002000 - 0x70003000
+```
+
+Ketiganya berdekatan.
+
+Lucid menggabungkannya menjadi:
+
+```text
+0x70000000 - 0x70003000
+```
+
+Jadi hanya satu operasi copy untuk tiga halaman tersebut.
+
+Kemudian `adjust_io_vecs()` membuat daftar operasi:
+
+```rust
+ResetIoVec {
+    src: offset + snapshot.data,
+    dst: *start,
+    len: *length,
+}
+```
+
+Artinya:
+
+| Field | Arti                               |
+| ----- | ---------------------------------- |
+| src   | Alamat data snapshot               |
+| dst   | Alamat memori Bochs                |
+| len   | Panjang data yang harus dipulihkan |
+
+GitHub
+
+### 7\. Mekanisme restore yang baru
+
+Sekarang kita sampai pada fungsi terpenting:
+
+`restore_snapshot()`.
+
+Implementasi barunya secara garis besar:
+
+```rust
+pub fn restore_snapshot(
+    contextp: *mut LucidContext
+) -> Result<(), LucidErr> {
+
+    let context =
+        LucidContext::from_ptr_mut(contextp);
+
+    // Restore MMU
+    context.mmu.restore(
+        &context.snapshot.mmu
+    );
+
+    if context.new_dirty_page == 1 {
+
+        let dirty_pages =
+            walk_dirty_page_map(
+                &mut context.snapshot
+            );
+
+        let reset_list =
+            context.snapshot.dirty_reset_list.clone();
+
+        context.snapshot.dirty_reset_list =
+            adjust_reset_ranges(
+                reset_list,
+                dirty_pages
+            );
+
+        context.snapshot.reset_io_vecs =
+            adjust_io_vecs(
+                &context.snapshot
+            );
+
+        context.new_dirty_page = 0;
+    }
+
+    reset_dirty_memory(
+        &context.snapshot.reset_io_vecs
+    );
+
+    Ok(())
+}
+```
+
+Fungsi terakhir:
+
+```rust
+fn reset_dirty_memory(
+    iovec: &[ResetIoVec]
+) {
+    for vec in iovec.iter() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                vec.src as *const u8,
+                vec.dst as *mut u8,
+                vec.len
+            );
+        }
+    }
+}
+```
+
+Jadi restore sekarang menggunakan `memcpy` untuk mengembalikan bagian memori yang pernah berubah.
+
+GitHub +1
+
+### Alur lengkap mekanisme snapshot baru
+
+Tahap 1 — Setup
+
+take_snapshot()
+
+* Simpan blok memori Bochs ke `/dev/shm`.
+
+* Buat dirty bitmap.
+
+* Simpan register dan MMU.
+
+* Ubah blok memori menjadi read-only.
+
+    Tahap 2 — Fuzzing
+
+    Bochs menjalankan testcase
+
+* Memori Bochs mengalami perubahan.
+
+* Dirty bitmap mencatat halaman yang berubah.
+
+* `new_dirty_page` menandakan adanya halaman baru.
+
+    Tahap 3 — Restore
+
+    restore_snapshot()
+
+* Periksa `new_dirty_page`.
+
+* Baca dirty bitmap.
+
+* Hitung alamat halaman.
+
+* Gabungkan halaman berdekatan.
+
+* Buat daftar operasi copy.
+
+    Tahap 4 — Reset
+
+    reset_dirty_memory()
+
+* Salin data snapshot ke halaman yang berubah.
+
+* MMU dikembalikan.
+
+* Siap menjalankan testcase berikutnya.
+
+Catatan: kode Rust di commit ini memperlihatkan bagaimana bitmap dikonsumsi dan bagaimana restore dilakukan. Penulisan bit bitmap oleh sisi Bochs merupakan bagian integrasi lainnya; jangan menyimpulkan seluruh implementasi penandaan dirty page hanya dari fungsi Rust tersebut.
+
+### 8\. Perubahan lain yang perlu diketahui
+
+Selain snapshot, ada beberapa perubahan tambahan.
+
+| File                    | Perubahan                                                                                       |
+| ----------------------- | ----------------------------------------------------------------------------------------------- |
+| context.rs              | Menambahkan dirty bitmap pointer dan metadata ke LucidContext                                   |
+| loader.rs               | Ukuran 1 MB dikoreksi menjadi 1.048.576 byte                                                    |
+| mmu.rs                  | Ukuran default alokasi brk dan mmap mengikuti nilai 1 MiB yang benar                            |
+| mutator.rs              | GEN_SCRATCH_RATE turun dari 5% menjadi 1%                                                       |
+| coverage.rs             | Reset coverage map dipindah ke fill(0), yang menurut komentar penulis lebih cepat               |
+| main.rs                 | ID child diberikan melalui fuzz_loop(context, Some(i))                                          |
+| config.rs               | Default timeout, findings limit, dan stat interval ditentukan langsung saat parsing konfigurasi |
+| redqueen.rs             | Sebagian besar perubahan adalah dokumentasi dan komentar, bukan perubahan algoritma RedQueen    |
+| syscall.rs dan files.rs | Banyak penjelasan tambahan tentang emulasi file dan syscall                                     |
+
+GitHub +3
+
+### 9\. Apa pengaruhnya terhadap multi-process fuzzing?
+
+Ini bagian yang relevan dengan pembelajaran kita sebelumnya.
+
+Sebelumnya:
+
+```text
+Parent
+  |
+  +-- fork()
+         |
+         +-- Fuzzer 0
+         |     |
+         |     +-- Bochs
+         |     +-- Snapshot
+         |
+         +-- Fuzzer 1
+         |     |
+         |     +-- Bochs
+         |     +-- Snapshot
+         |
+         +-- Fuzzer 2
+               |
+               +-- Bochs
+               +-- Snapshot
+```
+
+Setelah perubahan dirty-page tracking, masing-masing child memiliki struktur snapshot sendiri melalui memory inheritance dan Copy-on-Write.
+
+Ketika Fuzzer 0 mengubah halaman memori, perubahan tersebut tidak otomatis mengubah halaman milik Fuzzer 1.
+
+Masing-masing fuzzer dapat memulihkan halaman yang berubah menggunakan snapshot yang diwarisinya.
+
+Penting: commit ini tidak memperkenalkan mekanisme multi-process baru. `fork()`, corpus synchronization, dan statistik multi-process pada dasarnya tetap seperti sebelumnya. Peningkatan utamanya adalah efisiensi restore memori pada setiap proses.
+
+### Kesimpulan
+
+Ada dua generasi mekanisme restore yang perlu kamu bedakan:
+
+| Commit fe967b8                              | Commit 6c3bc52                                               |
+| ------------------------------------------- | ------------------------------------------------------------ |
+| Restore seluruh blok memori                 | Restore hanya dirty pages                                    |
+| mmap(MAP_FIXED)                             | memcpy()                                                     |
+| Tidak perlu dirty bitmap                    | Menggunakan dirty bitmap                                     |
+| Biaya restore mengikuti ukuran seluruh blok | Biaya restore mengikuti jumlah halaman yang perlu dipulihkan |
+
+Menurut saya, bagian yang paling layak kita pelajari berikutnya adalah `snapshot.rs`, khususnya `take_snapshot()`, `walk_dirty_page_map()`, dan `restore_snapshot()`.
+
+Karena perubahan ini berkaitan langsung dengan optimasi inti Lucid: bagaimana menjalankan ribuan testcase tanpa harus memulihkan seluruh memori Bochs setiap kali.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Perbedaan paling penting adalah cara Lucid mengembalikan kondisi memori Bochs setelah satu testcase selesai.
+
+Snapshot lama mengembalikan seluruh blok memori, sedangkan snapshot baru hanya mengembalikan bagian memori yang berubah.
+
+Namun, ada satu hal yang perlu diluruskan: snapshot baru tetap menyimpan salinan seluruh memori awal. Yang berubah adalah mekanisme pemulihannya, bukan berarti Lucid hanya menyimpan halaman yang berubah.
+
+### 1\. Snapshot lama: simpan seluruh memori, restore seluruh memori
+
+Bayangkan ketika Bochs selesai booting, kondisi memorinya seperti ini:
+
+Snapshot awal — 16 MB
+
+P1
+
+P2
+
+P3
+
+P4
+
+P5
+
+P6
+
+P7
+
+P8
+
+P9
+
+P10
+
+P11
+
+P12
+
+P13
+
+P14
+
+P15
+
+P16
+
+Biru = isi memori yang disimpan sebagai snapshot awal.
+
+Kemudian testcase berjalan dan mengubah beberapa bagian memori.
+
+Memori setelah testcase
+
+P1
+
+P2
+
+P3
+
+P4
+
+P5
+
+P6
+
+P7
+
+P8
+
+P9
+
+P10
+
+P11
+
+P12
+
+P13
+
+P14
+
+P15
+
+P16
+
+Oranye = halaman yang berubah. Biru = halaman yang tidak berubah.
+
+Pada mekanisme lama, ketika testcase selesai, Lucid mengembalikan seluruh blok memori dari snapshot.
+
+```text
+Memori Bochs setelah testcase
+             |
+             v
+      Restore snapshot
+             |
+             v
+  Kembalikan seluruh 16 MB
+             |
+             v
+  Kondisi awal kembali
+```
+
+Walaupun hanya tiga halaman yang berubah, seluruh 16 MB tetap dipulihkan.
+
+### 2\. Snapshot baru: simpan seluruh memori, tetapi restore hanya yang berubah
+
+Pada commit `6c3bc52`, Lucid menambahkan mekanisme dirty page tracking.
+
+Konsepnya sederhana: Lucid mencatat halaman mana yang berubah selama testcase berjalan.
+
+Contoh:
+
+Dirty page bitmap
+
+0
+
+0
+
+1
+
+0
+
+0
+
+1
+
+0
+
+0
+
+0
+
+1
+
+0
+
+0
+
+0
+
+0
+
+0
+
+0
+
+1 = halaman berubah; 0 = halaman tidak berubah.
+
+Ketika testcase selesai, Lucid membaca bitmap tersebut.
+
+Misalnya hasilnya:
+
+```text
+Halaman berubah:
+P3
+P6
+P10
+```
+
+Lucid hanya mengambil isi ketiga halaman itu dari snapshot awal, lalu mengembalikannya ke memori Bochs.
+
+```text
+Memori Bochs setelah testcase
+             |
+             v
+       Baca dirty bitmap
+             |
+             v
+       Temukan P3, P6, P10
+             |
+             v
+  Ambil data halaman dari snapshot
+             |
+             v
+  Pulihkan hanya 3 halaman tersebut
+             |
+             v
+  Kondisi awal kembali
+```
+
+Halaman lainnya tidak perlu dipulihkan karena isinya memang belum berubah.
+
+### 3\. Perbandingan dengan contoh nyata
+
+Misalnya:
+
+* Ukuran snapshot: 16 MB.
+
+* Ukuran halaman: 4 KB.
+
+* Jumlah halaman: 4.096.
+
+* Halaman yang berubah: 3.
+
+| Operasi                   | Snapshot lama                  | Snapshot baru             |
+| ------------------------- | ------------------------------ | ------------------------- |
+| Menyimpan snapshot awal   | 16 MB                          | 16 MB                     |
+| Mencatat halaman berubah  | Tidak menggunakan dirty bitmap | Menggunakan dirty bitmap  |
+| Memeriksa halaman berubah | Tidak perlu                    | Ya                        |
+| Data yang dipulihkan      | 16 MB                          | 12 KB                     |
+| Metode restore            | Mapping ulang memori           | Copy halaman yang berubah |
+
+Perbandingan jumlah data yang dipulihkan
+
+Lama
+
+16 MB
+
+Baru
+
+12 KB
+
+Ilustrasi volume data yang dipulihkan, bukan hasil benchmark.
+
+Jadi, dalam contoh ini, jumlah data yang perlu dipulihkan berkurang sangat besar.
+
+### 4\. Apakah proses fuzzing berubah?
+
+Tidak. Alur fuzzing secara umum tetap sama.
+
+```text
+Bochs selesai boot
+       |
+       v
+Ambil snapshot awal
+       |
+       v
+Mulai fuzzing
+       |
+       v
+Masukkan testcase
+       |
+       v
+Bochs menjalankan testcase
+       |
+       v
+Testcase selesai
+       |
+       v
+Restore snapshot
+       |
+       v
+Testcase berikutnya
+```
+
+Yang berubah adalah pekerjaan di dalam tahap `Restore snapshot`.
+
+* Lama: kembalikan seluruh blok memori.
+
+* Baru: cari halaman yang berubah, lalu kembalikan halaman tersebut.
+
+### 5\. Hubungannya dengan multi-process
+
+Misalnya Lucid menjalankan empat fuzzer:
+
+```text
+                  fork()
+                    |
+          +---------+---------+
+          |         |         |
+          v         v         v
+       Fuzzer 0  Fuzzer 1  Fuzzer 2 ...
+          |         |         |
+          v         v         v
+       Snapshot  Snapshot  Snapshot
+       awal      awal      awal
+          |         |         |
+          v         v         v
+       Bochs     Bochs     Bochs
+          |         |         |
+          v         v         v
+       Dirty     Dirty     Dirty
+       pages     pages     pages
+          |         |         |
+          v         v         v
+       Restore   Restore   Restore
+```
+
+Masing-masing fuzzer mempunyai kondisi memori dan proses restore sendiri. Perubahan memori Fuzzer 0 tidak membuat Fuzzer 1 harus memulihkan halaman yang sama.
+
+### Kesimpulan
+
+Ada tiga hal yang perlu kamu ingat:
+
+* Snapshot lama: menyimpan kondisi awal dan mengembalikan seluruh blok memori.
+
+* Snapshot baru: tetap menyimpan kondisi awal seluruh memori, tetapi mencatat halaman yang berubah dan hanya memulihkan halaman tersebut.
+
+* Tujuan perubahan: mengurangi pekerjaan restore agar Lucid dapat menjalankan testcase lebih cepat.
+
+Jadi, perubahan ini bukan membuat snapshot awal lebih kecil, melainkan membuat proses reset setelah fuzzing jauh lebih efisien.
+
+Referensi checkout: [Snapshot lama](https://github.com/h0mbre/Lucid/commit/fe967b8b2025f543ab0bb757f281a55b1964375a?utm_source=chatgpt.com) dan [Snapshot baru](https://github.com/h0mbre/Lucid/commit/6c3bc525f5d378d86f4696a698e671ad42033c33?utm_source=chatgpt.com).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Memproses selama 15s
+
+Benar, yang ingin kita telusuri adalah alur teknis sejak halaman snapshot diberi proteksi, sampai write ke halaman tersebut terdeteksi dan akhirnya dipulihkan. Jadi bukan hanya fungsi `restore_snapshot()`.
+
+Hal penting: proteksi halaman dan dirty bitmap adalah dua tahap berbeda. Proteksi membuat penulisan bisa terdeteksi; mekanisme penanganan fault kemudian mencatat halaman yang terkena.
+
+Saya sudah menemukan bagian awalnya di source. Ada satu detail penting: `mprotect()` di sini melindungi seluruh rentang snapshot sekaligus, bukan memanggil proteksi satu per satu untuk setiap halaman.
+
+### 1\. `take_snapshot()` — menyimpan baseline lalu mengunci memori
+
+File: [`src/snapshot.rs`, baris 127–170](https://github.com/h0mbre/Lucid/blob/6c3bc525f5d378d86f4696a698e671ad42033c33/src/snapshot.rs?utm_source=chatgpt.com#L127-L170)
+
+Urutannya:
+
+```text
+take_snapshot()
+      |
+      v
+save_snapshot_devshm(base, length)
+      |
+      v
+Simpan seluruh isi memori ke /dev/shm
+      |
+      v
+snapshot.data = alamat hasil mmap
+      |
+      v
+Simpan MMU
+      |
+      v
+Simpan register Bochs
+      |
+      v
+mprotect(base, length, PROT_READ)
+      |
+      v
+Snapshot selesai
+```
+
+Bagian yang paling penting:
+
+```rust
+libc::mprotect(
+    context.snapshot.base as *mut libc::c_void,
+    context.snapshot.length,
+    libc::PROT_READ,
+);
+```
+
+Artinya, seluruh halaman dalam rentang tersebut sekarang boleh dibaca, tetapi tidak boleh ditulis.
+
+### 2\. Setelah diproteksi, apa yang terjadi ketika Bochs menulis?
+
+Misalkan Bochs mencoba menulis ke halaman kedua:
+
+Sebelum penulisan
+
+P1
+
+Read-only
+
+P2
+
+Read-only
+
+P3
+
+Read-only
+
+P4
+
+Read-only
+
+Semua halaman snapshot dilindungi.
+
+Bochs mencoba menulis P2
+
+Write protection fault
+
+Penulisan ke halaman read-only tidak bisa langsung dilakukan.
+
+Halaman yang terkena perlu dicatat sebagai dirty
+
+0
+
+P1
+
+1
+
+P2
+
+0
+
+P3
+
+0
+
+P4
+
+Secara prinsip, inilah mekanisme write protection: penulisan pertama ke halaman yang dilindungi harus ditangani sebelum penulisan dapat dilanjutkan.
+
+Namun, ada detail yang perlu kita pastikan dari implementasi Bochs: siapa yang menangani fault tersebut, bagaimana halaman dibuat writable kembali, dan siapa yang mengisi bitmap. Jangan langsung menganggap `mprotect()` sendiri mengisi bitmap—ia hanya mengubah izin akses halaman.
+
+### 3\. Di mana bitmap disiapkan dan diberikan ke Bochs?
+
+Masih di `src/snapshot.rs`, fungsi `Snapshot::new()`:
+
+[`snapshot.rs`, baris 41–69](https://github.com/h0mbre/Lucid/blob/6c3bc525f5d378d86f4696a698e671ad42033c33/src/snapshot.rs?utm_source=chatgpt.com#L41-L69)
+
+```rust
+let num_pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+let bitmap_size = (num_pages + 7) / 8;
+let dirty_map = vec![0u8; bitmap_size];
+
+let dirty_map_addr = dirty_map.as_ptr() as usize;
+```
+
+Bitmap dimulai dengan semua bit bernilai `0`.
+
+Kemudian di `LucidContext::new()`:
+
+[`context.rs`, baris 519–523](https://github.com/h0mbre/Lucid/blob/6c3bc525f5d378d86f4696a698e671ad42033/src/context.rs?utm_source=chatgpt.com#L519-L523)
+
+```rust
+dirty_map_addr: snapshot.dirty_map_addr,
+dirty_block_start: snapshot.dirty_block_start,
+dirty_block_length: snapshot.dirty_block_length,
+new_dirty_page: 0,
+```
+
+Alamat bitmap dan informasi rentang memori dimasukkan ke dalam `LucidContext`, yang juga menjadi struktur komunikasi dengan sisi Bochs.
+
+### 4\. Setelah bitmap terisi, Lucid melakukan apa?
+
+Inilah bagian yang sudah bisa kita pastikan dari Rust.
+
+Di `restore_snapshot()`:
+
+[`snapshot.rs`, baris 337–371](https://github.com/h0mbre/Lucid/blob/6c3bc525f5d378d86f4696a698e671ad42033c33/src/snapshot.rs?utm_source=chatgpt.com#L337-L371)
+
+```rust
+if context.new_dirty_page == 1 {
+    let dirty_pages = walk_dirty_page_map(&mut context.snapshot);
+
+    let reset_list = context.snapshot.dirty_reset_list.clone();
+
+    context.snapshot.dirty_reset_list =
+        adjust_reset_ranges(reset_list, dirty_pages);
+
+    context.snapshot.reset_io_vecs =
+        adjust_io_vecs(&context.snapshot);
+
+    context.new_dirty_page = 0;
+}
+
+reset_dirty_memory(&context.snapshot.reset_io_vecs);
+```
+
+Alurnya:
+
+* `new_dirty_page` memberi tahu Rust bahwa ada halaman dirty baru.
+
+* `walk_dirty_page_map()` membaca bitmap dan mencari halaman yang ditandai.
+
+* `adjust_reset_ranges()` menggabungkan halaman bersebelahan.
+
+* `adjust_io_vecs()` menentukan alamat sumber snapshot dan alamat tujuan Bochs.
+
+* `reset_dirty_memory()` menyalin kembali data awal.
+
+### 5\. Bagian yang perlu kita bedah berikutnya
+
+Ada satu bagian yang belum kita identifikasi sampai ke implementasi instruksinya: kode yang menangani write protection fault dan mengubah dirty bitmap.
+
+Dari source Rust yang sudah kita lihat, kita tahu:
+
+* `take_snapshot()` memasang `PROT_READ`.
+
+* `Snapshot` menyediakan `dirty_map_addr`.
+
+* `restore_snapshot()` membaca bitmap.
+
+* Komentar `snapshot.rs` baris 31 secara eksplisit menyebut bitmap tersebut diperbarui oleh Bochs.
+
+Jadi, jangan mencari mekanisme pengisian bitmap di `walk_dirty_page_map()`. Kita perlu masuk ke kode integrasi Bochs pada commit yang sama untuk menemukan penanganan write fault dan penandaan bit.
+
+[Source lengkap commit 6c3bc52](https://github.com/h0mbre/Lucid/tree/6c3bc525f5d378d86f4696a698e671ad42033c33?utm_source=chatgpt.com).
+
+Urutan pembelajaran selanjutnya: kita telusuri kode Bochs yang menangani halaman read-only, lalu ikuti bagaimana kode itu mengubah `dirty_map` dan `new_dirty_page`. Itu akan melengkapi mekanisme dirty snapshot dari awal sampai restore.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Nah, bagian yang kamu maksud adalah jalur dari Bochs ketika mengakses halaman yang dilindungi hingga terjadi penandaan dirty.
+
+Kita sudah tahu `LucidContext` memberikan informasi berikut kepada sisi Bochs:
+
+* `dirty_map_addr`: alamat bitmap yang harus diisi.
+
+* `dirty_block_start`: alamat awal rentang memori yang dipantau.
+
+* `dirty_block_length`: ukuran rentang memori.
+
+* `new_dirty_page`: penanda bahwa ada halaman dirty baru.
+
+Tetapi perlu dibedakan: Bochs menyentuh halaman tidak selalu memicu fault. Membaca halaman `PROT_READ` tetap diperbolehkan. Yang memicu proteksi adalah ketika ada penulisan (`write`) ke halaman tersebut.
+
+Alur yang perlu kita telusuri adalah:
+
+* Bochs menulis ke halaman
+
+    Contoh: instruksi emulasi Bochs mengubah isi RAM guest.
+
+* Write protection fault
+
+    Akses tulis ke halaman host yang dilindungi memicu fault.
+
+* Fault handler
+
+    Handler harus mengetahui alamat halaman yang menyebabkan fault.
+
+* Menandai dirty bitmap
+
+    Menghitung indeks halaman berdasarkan `dirty_block_start`, lalu mengubah bit pada `dirty_map_addr`.
+
+* Mengizinkan penulisan
+
+    Halaman harus dibuat writable kembali atau mekanisme akses tulisnya ditangani agar Bochs dapat melanjutkan.
+
+* Restore
+
+    `restore_snapshot()` membaca bitmap dan mengembalikan isi halaman dari baseline.
+
+Yang belum bisa saya pastikan adalah implementasi langkah 2–5 pada commit tersebut. Bisa saja jalurnya melalui handler `SIGSEGV` di proses Lucid, bukan handler fault internal Bochs. Keduanya berbeda secara teknis, jadi saya tidak ingin mengarang nama fungsi atau menunjukkan kode yang keliru.
+
+Untuk menunjukkan baris kode yang tepat, unggah source checkout `6c3bc525f5d378d86f4696a698e671ad42033c33` (terutama direktori `src/` dan patch/source Bochs). Saya akan telusuri dari pengiriman `LucidContext` sampai instruksi yang mengubah `dirty_map`, termasuk handler fault dan mekanisme membuka proteksi halaman.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Ya. Commit `246596b35d2c8c1815800cabbe7eeb278d6557a4` memang menambahkan mekanisme penanganan dirty snapshot di sisi Bochs. Bahkan, diff-nya memperlihatkan secara langsung mekanisme yang sebelumnya belum kita temukan: Bochs memasang `SIGSEGV` handler untuk mendeteksi halaman memori yang pertama kali ditulis.
+
+Ini sangat relevan dengan crash yang sedang kita investigasi pada commit `6c3bc52`.
+
+Saya memeriksa [diff commit 246596b](https://github.com/h0mbre/Lucid/commit/246596b35d2c8c1815800cabbe7eeb278d6557a4?utm_source=chatgpt.com). Commit tersebut memiliki parent `111146a`, mengubah empat file, dan menambahkan 205 baris serta menghapus 32 baris. Salah satu perubahan utamanya adalah `patches/bochs.patch`. GitHub
+
+### 1\. Mekanisme baru di Bochs
+
+Patch menambahkan fungsi berikut di `bochs/main.cc`:
+
+```c
+void lucid_segv_handler(int signo, siginfo_t *si, void *unused)
+```
+
+Fungsi ini dipanggil ketika proses menerima `SIGSEGV`.
+
+Alur utamanya:
+
+```c
+size_t fault_addr = (size_t)si->si_addr;
+
+size_t lower = g_lucid_ctx->dirty_block_start;
+size_t upper = lower + g_lucid_ctx->dirty_block_length;
+
+if (!(lower <= fault_addr && upper > fault_addr)) {
+    return;
+}
+```
+
+Pertama, handler memeriksa apakah alamat yang menyebabkan fault berada dalam rentang memori yang dikelola dirty snapshot.
+
+Jika berada di luar rentang tersebut, handler tidak memperlakukannya sebagai dirty-page fault.
+
+### 2\. Menandai halaman sebagai dirty
+
+Bagian berikut adalah inti dirty tracking:
+
+```c
+uint8_t *bitmap = g_lucid_ctx->dirty_map_addr;
+
+size_t fault_page = fault_addr & PAGE_MASK;
+
+size_t page_idx = (fault_page - lower) / PAGE_SIZE;
+
+size_t byte_idx = page_idx / 8;
+size_t bit_idx = page_idx % 8;
+
+bitmap[byte_idx] |= (1 << bit_idx);
+
+g_lucid_ctx->new_dirty_page = 1;
+```
+
+Penjelasannya:
+
+* Ambil alamat halaman yang mengalami fault.
+
+* Hitung indeks halaman relatif terhadap `dirty_block_start`.
+
+* Tentukan byte dan bit yang mewakili halaman tersebut di bitmap.
+
+* Set bit tersebut menjadi `1`.
+
+* Set `new_dirty_page = 1` agar Lucid mengetahui ada halaman baru yang harus dipulihkan.
+
+Jadi, bitmap dirty tidak otomatis diisi oleh `mprotect()`. Bitmap diisi oleh handler ketika terjadi percobaan penulisan ke halaman yang dilindungi.
+
+### 3\. Membuka kembali permission halaman
+
+Setelah halaman ditandai dirty, handler menjalankan:
+
+```c
+long start = fault_page;
+long len = LUCID_PAGE;
+long prot = PROT_READ | PROT_WRITE;
+
+if (passthrough_syscall3(SYS_mprotect, start, len, prot) < 0) {
+    return;
+}
+
+return;
+```
+
+Inilah bagian yang memungkinkan eksekusi dilanjutkan.
+
+Urutannya:
+
+* Awalnya halaman hanya `PROT_READ`.
+
+* Bochs mencoba menulis ke halaman tersebut.
+
+* Linux mengirim `SIGSEGV`.
+
+* `lucid_segv_handler()` mencatat halaman di bitmap.
+
+* Handler mengubah permission halaman menjadi `PROT_READ | PROT_WRITE`.
+
+* Setelah handler kembali, instruksi penulisan yang sebelumnya gagal dapat dicoba kembali.
+
+Jadi, halaman hanya dibuka untuk ditulis setelah pertama kali mengalami write fault.
+
+### 4\. Bagaimana handler dipasang?
+
+Patch juga menambahkan:
+
+```c
+void lucid_setup_signal_handler(void)
+{
+    lucid_sigaction_t new_act = { 0 };
+    lucid_sigaction_t old_act = { 0 };
+
+    // Retrieve old sigaction
+    passthrough_syscall4(
+        SYS_rt_sigaction,
+        SIGSEGV,
+        0,
+        (long)&old_act,
+        8
+    );
+
+    memcpy(&new_act, &old_act, sizeof(lucid_sigaction_t));
+
+    new_act.handler = lucid_segv_handler;
+    new_act.flags |= SA_SIGINFO;
+
+    passthrough_syscall4(
+        SYS_rt_sigaction,
+        SIGSEGV,
+        (long)&new_act,
+        (long)&old_act,
+        8
+    );
+}
+```
+
+Kemudian `bxmain()` memanggilnya:
+
+```c
+#if BX_LUCID
+lucid_setup_signal_handler();
+#endif
+```
+
+Artinya, handler dipasang saat inisialisasi Bochs, bukan baru ketika snapshot dipulihkan. GitHub
+
+### 5\. Alur lengkap dirty snapshot setelah patch ini
+
+Lucid mengambil snapshot
+
+`mprotect(PROT_READ)`
+
+Bochs menjalankan instruksi
+
+Mencoba menulis ke halaman
+
+Linux menghasilkan SIGSEGV
+
+Halaman belum writable
+
+lucid_segv_handler()
+
+Tandai bit pada dirty bitmap
+
+mprotect(PROT_READ | PROT_WRITE)
+
+Halaman menjadi writable
+
+Instruksi Bochs dilanjutkan
+
+Penulisan berhasil
+
+Lucid melakukan restore
+
+Memulihkan halaman dirty dari baseline
+
+### 6\. Hubungannya dengan crash pada commit 6c3bc52
+
+Ini bagian yang paling penting.
+
+Pada investigasi sebelumnya, kita mendapatkan:
+
+```text
+0x582000 - 0x21fdd000  r--p
+```
+
+Dan crash terjadi ketika instruksi berikut dijalankan:
+
+```asm
+mov %rax,(%r12)
+```
+
+Dengan:
+
+```text
+r12 = 0x2cf3e70
+si_code = 2 (SEGV_ACCERR)
+```
+
+Artinya, proses mencoba menulis ke halaman yang tidak memiliki izin tulis.
+
+Commit `246596b` menunjukkan mekanisme yang seharusnya menangani kondisi tersebut: `lucid_segv_handler()`.
+
+Namun, kita belum bisa menyimpulkan bahwa crash pada `6c3bc52` pasti disebabkan oleh patch Bochs yang belum diterapkan. Kita perlu membandingkan versi dan konfigurasi Bochs yang digunakan saat membangun Lucid.
+
+Ada satu hal yang perlu diperiksa: commit `246596b` adalah commit setelah parent `111146a`. Kita perlu memastikan apakah commit `6c3bc52` sudah memiliki atau belum memiliki implementasi handler yang sama.
+
+Untuk membandingkannya di repository lokal, jalankan:
+
+```bash
+git show 246596b35d2c8c1815800cabbe7eeb278d6557a4
+```
+
+Lalu:
+
+```bash
+git log --all --oneline -- patches/bochs.patch
+```
+
+Dan untuk mencari implementasi handler di seluruh riwayat:
+
+```bash
+git log --all -S'lucid_segv_handler' --oneline -- patches/bochs.patch
+```
+
+Kesimpulan: Ya, commit `246596b` menambahkan implementasi konkret dirty-page fault handling di patch Bochs. Ini adalah bagian yang menghubungkan `mprotect(PROT_READ)` dengan dirty bitmap dan pembukaan kembali permission halaman. Langkah selanjutnya adalah memastikan apakah patch ini sudah ada di versi Bochs yang dipakai commit `6c3bc52`.

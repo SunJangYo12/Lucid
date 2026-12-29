@@ -1,0 +1,3236 @@
+Kita lanjut dari commit sebelumnya, `16d5ff4292e9b3f9c255c1abc7ae2392c2163feb`, lalu bandingkan dengan commit baru:
+
+`367067ef3b5d4c7087665ddc29a694781677e8f2`
+
+Fokusnya adalah perubahan pada implementasi RedQueen: apakah algoritmanya berubah, apakah alur `TraceHash` dan `Cmplog` berubah, serta apakah ada perubahan pada cara kandidat input dibuat dan dimasukkan ke antrean fuzzing.
+
+### Kesimpulan utama
+
+Commit `367067e` tidak mengubah algoritma RedQueen di sisi Rust secara langsung. Perubahan besarnya justru berada di sisi Bochs, yaitu menambahkan dan memperbaiki instrumentasi agar Bochs benar-benar dapat mengumpulkan data yang dibutuhkan RedQueen.
+
+Commit ini berjudul Updated Redqueen additions in Bochs patch. Perubahannya hanya pada `patches/bochs.patch`, dengan 589 penambahan dan 221 penghapusan baris. GitHub +1
+
+Ada tiga perubahan penting.
+
+### 1\. Bochs sekarang mengumpulkan TraceHash
+
+Pada commit sebelumnya, Rust sudah memiliki fungsi:
+
+```rust
+input_trace_hash(context)
+```
+
+Fungsi tersebut mengubah mode CPU menjadi `TraceHash`, menjalankan testcase, kemudian membaca `context.trace_hash`.
+
+Namun, agar hash tersebut berguna, Bochs harus memperbarui nilai `trace_hash` setiap kali instruksi dieksekusi.
+
+Commit baru menambahkan callback:
+
+```cpp
+void bx_instr_before_execution(
+    unsigned cpu,
+    bxInstruction_c *i,
+    bx_address eip
+) {
+    if (g_lucid_ctx->cpu_mode != TRACE_HASH) {
+        return;
+    }
+
+    g_lucid_ctx->trace_hash =
+        dbj2_hash_trace(g_lucid_ctx->trace_hash, eip);
+}
+```
+
+Perhatikan bagian ini:
+
+```cpp
+g_lucid_ctx->cpu_mode != TRACE_HASH
+```
+
+Artinya, callback hanya menghitung hash ketika Bochs berjalan dalam mode `TRACE_HASH`.
+
+Kemudian setiap alamat instruksi (`eip`) dimasukkan ke perhitungan hash.
+
+Sumber: perubahan instrument.cc dan cpu.cc dalam patch. GitHub
+
+Alurnya menjadi:
+
+```text
+Rust: input_trace_hash()
+        |
+        v
+cpu_mode = TraceHash
+        |
+        v
+run_fuzzcase()
+        |
+        v
+Bochs menjalankan instruksi
+        |
+        v
+BX_INSTR_BEFORE_EXECUTION()
+        |
+        v
+bx_instr_before_execution()
+        |
+        v
+cpu_mode == TRACE_HASH?
+        |
+        +---- tidak ---> lanjut eksekusi
+        |
+        +---- ya
+               |
+               v
+        dbj2_hash_trace()
+               |
+               v
+        context.trace_hash diperbarui
+```
+
+Jadi, `input_trace_hash()` di Rust sekarang memiliki implementasi pengumpulan hash di sisi Bochs.
+
+### 2\. Bochs sekarang benar-benar melaporkan operand perbandingan
+
+Ini perubahan yang sangat penting untuk RedQueen.
+
+Pada patch baru, ditambahkan macro:
+
+```cpp
+#define BX_INST_REPORT_CMP(op1, op2, size, eip) \
+    do {                                        \
+        if (g_lucid_ctx->cpu_mode == CMPLOG)    \
+            g_lucid_report_cmps(                \
+                g_lucid_ctx,                    \
+                (size_t)(op1),                   \
+                (size_t)(op2),                   \
+                size,                            \
+                (size_t)(eip));                  \
+    } while (0)
+```
+
+Artinya, ketika Bochs sedang dalam mode `CMPLOG`, operand perbandingan dikirim ke fungsi Rust:
+
+```cpp
+g_lucid_report_cmps(...)
+```
+
+Kemudian di Rust, fungsi tersebut mengarah ke `lucid_report_cmps()` yang sebelumnya sudah kita pelajari.
+
+GitHub +1
+
+Commit ini juga menambahkan pemanggilan macro tersebut ke sejumlah implementasi instruksi aritmetika Bochs:
+
+* `arith8.cc`
+
+* `arith16.cc`
+
+* `arith32.cc`
+
+* `arith64.cc`
+
+Contohnya:
+
+```cpp
+SET_FLAGS_OSZAPC_SUB_32(op1_32, op2_32, diff_32);
+
+// Added for fuzzing with Lucid in cmplog mode
+BX_INST_REPORT_CMP(op1_32, op2_32, 32, RIP);
+
+BX_NEXT_INSTR(i);
+```
+
+Dengan demikian, ketika instruksi yang diinstrumentasi tersebut dieksekusi dalam mode `CMPLOG`, Bochs mengirim kedua operand beserta ukuran dan alamat instruksi ke Rust.
+
+GitHub +1
+
+Alur lengkapnya:
+
+```text
+Rust: cmplog_pass()
+        |
+        v
+cpu_mode = Cmplog
+        |
+        v
+run_fuzzcase()
+        |
+        v
+Bochs menjalankan instruksi
+        |
+        v
+Instruksi yang diinstrumentasi
+        |
+        v
+BX_INST_REPORT_CMP(op1, op2, ...)
+        |
+        v
+cpu_mode == CMPLOG?
+        |
+        +---- tidak ---> tidak mengirim operand
+        |
+        +---- ya
+               |
+               v
+        g_lucid_report_cmps()
+               |
+               v
+        lucid_report_cmps() di Rust
+               |
+               v
+        update_operands()
+               |
+               v
+        redqueen.cmp_operand_map
+```
+
+Inilah penghubung nyata antara eksekusi instruksi Bochs dan pengumpulan operand RedQueen di Rust.
+
+### 3\. Instrumentasi coverage juga diperbarui
+
+Commit ini juga memperbarui callback branch Bochs.
+
+Contohnya:
+
+```cpp
+void bx_instr_cnear_branch_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint32_t hash =
+        dbj2_hash_coverage(branch_eip, new_eip);
+
+    update_coverage_map(hash);
+}
+```
+
+Untuk branch yang tidak diambil, callback juga sekarang menerima alamat tujuan (`new_eip`).
+
+Selain itu, fungsi `bx_instr_before_execution()` mendapatkan alamat instruksi agar dapat dipakai untuk TraceHash.
+
+GitHub
+
+Ini berarti patch tersebut tidak hanya mengurus RedQueen, tetapi juga memperbarui mekanisme instrumentasi coverage dan tracing Bochs.
+
+### Perbandingan commit sebelumnya dan sekarang
+
+| Bagian             | Commit 16d5ff4 | Commit 367067e                                    |
+| ------------------ | -------------- | ------------------------------------------------- |
+| RedQueen di Rust   | Sudah ada      | Tidak diubah dalam commit ini                     |
+| input_trace_hash() | Sudah ada      | Sekarang didukung callback TraceHash di Bochs     |
+| cmplog_pass()      | Sudah ada      | Sekarang operand dikirim dari instrumentasi Bochs |
+| Operand map        | Sudah ada      | Mendapat sumber data dari Bochs                   |
+| Coverage branch    | Sudah ada      | Callback dan perhitungan diperbarui               |
+
+### Jadi bagaimana pengaruhnya terhadap alur RedQueen?
+
+Alur besar yang kita pelajari sebelumnya tetap sama:
+
+Fuzzing normal
+
+```text
+generate_input()
+     |
+     v
+run_fuzzcase()
+     |
+     v
+check_coverage()
+     |
+     v
+ditemukan coverage baru?
+     |
+     v
+redqueen_pass()
+```
+
+RedQueen
+
+```text
+input_trace_hash()
+     |
+     v
+colorize_input()
+     |
+     v
+cmplog_pass()
+     |
+     v
+create_redqueen_inputs()
+     |
+     v
+redqueen.queue
+```
+
+Kandidat RedQueen
+
+```text
+generate_input()
+     |
+     v
+ambil kandidat dari redqueen.queue
+     |
+     v
+run_fuzzcase()
+     |
+     v
+check_coverage()
+```
+
+Yang berubah adalah apa yang terjadi di dalam Bochs ketika `input_trace_hash()` dan `cmplog_pass()` menjalankan testcase.
+
+Intinya: commit `16d5ff4` sudah menyiapkan logika RedQueen di Rust, sedangkan commit `367067e` memperbaiki instrumentasi Bochs agar logika tersebut memperoleh data eksekusi dan operand perbandingan yang dibutuhkannya.
+
+Satu batasan penting: patch ini menunjukkan instrumentasi pada sejumlah handler aritmetika, bukan bukti bahwa seluruh jenis instruksi perbandingan x86 sudah tercakup.
+
+Untuk melihat kode secara langsung, berikut [diff lengkap commit 367067e](https://github.com/h0mbre/Lucid/commit/367067ef3b5d4c7087665ddc29a694781677e8f2.patch?utm_source=chatgpt.com).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Pada commit `16d5ff4292e9b3f9c255c1abc7ae2392c2163feb`, alur normal Lucid yang kamu tulis tetap menjadi fondasi. RedQueen tidak menggantikan `context_switch()`, `switch_handler()`, `jump_to_bochs()`, atau mekanisme snapshot.
+
+Perbedaannya adalah setelah satu testcase selesai dan kontrol kembali ke Rust, Lucid dapat menjalankan proses tambahan bernama `redqueen_pass()`.
+
+Jadi, RedQueen bekerja di sisi orchestrator Rust, dengan meminta Bochs menjalankan testcase beberapa kali dalam mode berbeda.
+
+### 1\. Alur normal ditambah RedQueen
+
+Bagian awal yang kamu tulis tidak berubah:
+
+```text
+main()
+  |
+  v
+load_bochs()
+  |
+  v
+LucidContext::new()
+  |
+  v
+start_bochs()
+  |
+  v
+context_switch()
+  |
+  v
+switch_handler()
+  |
+  v
+jump_to_bochs()
+  |
+  v
+[BOCHS] Bochs mulai berjalan
+  |
+  v
+[BOCHS] cpu_loop()
+  |
+  v
+[BOCHS] lucid_take_snapshot()
+  |
+  v
+context_switch()
+  |
+  v
+switch_handler()
+  |
+  v
+take_snapshot()
+  |
+  v
+restore_lucid_execution()
+  |
+  v
+Kembali ke main() + register_input()
+  |
+  v
+fuzz_loop()
+```
+
+Setelah masuk `fuzz_loop()`, ada perubahan penting.
+
+### 2\. Eksekusi fuzzing biasa
+
+Di dalam `fuzz_loop()`, urutannya:
+
+```rust
+loop {
+    reset_bochs(context)?;
+
+    generate_input(context);
+
+    insert_fuzzcase(context);
+
+    run_fuzzcase(context)?;
+
+    let redqueen = check_coverage(context);
+
+    fuzzcase_epilogue(context);
+
+    if redqueen {
+        redqueen_pass(context)?;
+    }
+}
+```
+
+Sumber: `src/context.rs`, fungsi `fuzz_loop()`, baris 933–970. GitHub
+
+Kita lihat apa yang terjadi.
+
+A. `reset_bochs()`
+
+```rust
+reset_bochs(context)?;
+```
+
+Mengembalikan Bochs ke snapshot awal.
+
+B. `generate_input()`
+
+```rust
+generate_input(context);
+```
+
+Di commit ini, fungsi tersebut sudah dimodifikasi agar memprioritaskan input dari RedQueen queue:
+
+```rust
+if let Some(input) = context.redqueen.queue.pop() {
+    context.mutator.memcpy_input(&input);
+} else {
+    context.mutator.generate_input();
+}
+```
+
+Jadi ada dua sumber input:
+
+* Input hasil mutasi biasa.
+
+* Input hasil mutasi RedQueen.
+
+C. `insert_fuzzcase()`
+
+Input disalin ke alamat buffer guest:
+
+```rust
+core::ptr::copy_nonoverlapping(
+    context.mutator.input.as_ptr(),
+    context.input_buf_addr as *mut u8,
+    context.mutator.input.len()
+);
+```
+
+D. `run_fuzzcase()`
+
+Memanggil:
+
+```rust
+resume_bochs(context);
+```
+
+Kemudian Bochs melanjutkan eksekusi dari snapshot.
+
+Di guest, harness menjalankan testcase sampai selesai atau mengalami crash. Bochs mengembalikan kontrol ke Lucid melalui mekanisme `PostFuzzHook` seperti yang sudah kamu uraikan.
+
+E. `check_coverage()`
+
+```rust
+let redqueen = check_coverage(context);
+```
+
+Di sini variabel `redqueen` sebenarnya adalah boolean yang menunjukkan apakah ditemukan coverage baru.
+
+Jika coverage baru ditemukan, input disimpan dan statistik diperbarui.
+
+F. `fuzzcase_epilogue()`
+
+Memperbarui statistik testcase dan membersihkan crash flag jika diperlukan.
+
+Setelah itu baru RedQueen dipanggil.
+
+### 3\. Kapan RedQueen mulai bekerja?
+
+Bagian ini:
+
+```rust
+if redqueen {
+    let start = start_timer();
+    redqueen_pass(context)?;
+    end_timer(&mut context.stats.batch_redqueen, start);
+}
+```
+
+Artinya:
+
+```text
+Testcase selesai
+      |
+      v
+Coverage diperiksa
+      |
+      +---- Tidak ada coverage baru
+      |          |
+      |          v
+      |     Kembali ke loop
+      |
+      +---- Ada coverage baru
+                 |
+                 v
+           redqueen_pass()
+```
+
+Jadi RedQueen tidak dijalankan untuk setiap testcase.
+
+Pada implementasi commit ini, RedQueen dipanggil ketika `check_coverage()` melaporkan coverage baru.
+
+Ini juga berarti input yang berhasil membuka jalur baru menjadi bahan analisis RedQueen.
+
+### 4\. Apa yang terjadi di dalam `redqueen_pass()`?
+
+Setelah dipanggil dari `fuzz_loop()`, Lucid masuk ke fungsi ini:
+
+```rust
+pub fn redqueen_pass(
+    context: &mut LucidContext
+) -> Result<(), LucidErr> {
+
+    reset_bochs(context)?;
+
+    insert_fuzzcase(context);
+
+    let trace_hash = input_trace_hash(context)?;
+
+    colorize_input(context, trace_hash)?;
+
+    cmplog_pass(context)?;
+
+    create_redqueen_inputs(context);
+
+    context.redqueen.cmp_operand_map.clear();
+
+    Ok(())
+}
+```
+
+Sekarang kita masukkan mekanisme context switching yang sudah kamu pahami.
+
+### Tahap A — Persiapan RedQueen
+
+```rust
+reset_bochs(context)?;
+insert_fuzzcase(context);
+```
+
+Lucid:
+
+* Mengembalikan Bochs ke snapshot awal.
+
+* Memasukkan kembali input yang coverage-nya baru ditemukan.
+
+Belum ada mutasi RedQueen pada tahap ini.
+
+### Tahap B — TraceHash
+
+```rust
+let trace_hash = input_trace_hash(context)?;
+```
+
+Di dalam `input_trace_hash()`:
+
+```rust
+let backup = context.cpu_mode;
+
+context.cpu_mode = CpuMode::TraceHash;
+
+run_fuzzcase(context)?;
+
+let hash = context.trace_hash;
+
+context.trace_hash = 0;
+
+context.cpu_mode = backup;
+
+context.coverage.reset();
+```
+
+Perhatikan bahwa `run_fuzzcase()` memanggil `resume_bochs()`.
+
+Jadi terjadi context switch lagi:
+
+```text
+[RUST / LUCID]
+    |
+    | cpu_mode = TraceHash
+    |
+    v
+run_fuzzcase()
+    |
+    v
+resume_bochs()
+    |
+    v
+context_switch()
+    |
+    v
+switch_handler()
+    |
+    | VmExit::ResumeBochs
+    v
+restore_bochs_execution()
+    |
+    v
+[BOCHS]
+    |
+    v
+Menjalankan testcase dalam TraceHash mode
+    |
+    v
+Harness selesai
+    |
+    v
+lucid_postfuzz_hook()
+    |
+    v
+context_switch()
+    |
+    v
+switch_handler()
+    |
+    v
+restore_lucid_execution()
+    |
+    v
+[RUST / LUCID]
+    |
+    v
+Mengambil context.trace_hash
+```
+
+Jadi, RedQueen tidak menjalankan Bochs secara langsung dari Rust. Setiap kali RedQueen membutuhkan eksekusi target, ia menggunakan jalur `run_fuzzcase()` → `resume_bochs()` → context switch yang sama seperti fuzzing normal.
+
+### Tahap C — Colorization
+
+```rust
+colorize_input(context, trace_hash)?;
+```
+
+Pada tahap ini, Lucid mengubah sebagian byte input menjadi nilai acak dan menjalankan testcase lagi untuk membandingkan trace hash.
+
+Misalnya:
+
+```text
+Input awal:
+41 42 43 44 45 46 47 48
+```
+
+Setelah mengacak rentang tertentu:
+
+```text
+Input percobaan:
+91 82 73 64 45 46 47 48
+```
+
+Jika trace hash masih sama, perubahan tersebut dipertahankan.
+
+Jika berubah, rentang tersebut dipecah dan dicoba lagi.
+
+Setiap pengukuran trace hash kembali menjalankan Bochs melalui `run_fuzzcase()`.
+
+Hasil akhirnya adalah input colorized yang akan digunakan untuk tahap Cmplog.
+
+### Tahap D — Cmplog
+
+```rust
+cmplog_pass(context)?;
+```
+
+Di sini mode Bochs diubah:
+
+```rust
+context.cpu_mode = CpuMode::Cmplog;
+```
+
+Kemudian:
+
+```rust
+reset_bochs(context)?;
+insert_fuzzcase(context);
+run_fuzzcase(context)?;
+```
+
+Alurnya:
+
+```text
+[RUST]
+cpu_mode = Cmplog
+    |
+    v
+reset_bochs()
+    |
+    v
+insert_fuzzcase()
+    |
+    v
+run_fuzzcase()
+    |
+    v
+resume_bochs()
+    |
+    v
+context_switch()
+    |
+    v
+switch_handler()
+    |
+    v
+restore_bochs_execution()
+    |
+    v
+[BOCHS]
+Menjalankan input colorized
+    |
+    v
+Menemukan instruksi perbandingan
+    |
+    v
+lucid_report_cmps()
+    |
+    v
+update_operands()
+    |
+    v
+cmp_operand_map
+    |
+    v
+Harness selesai
+    |
+    v
+POST_FUZZ_HOOK
+    |
+    v
+Kembali ke Rust
+```
+
+Inilah tahap ketika data operand perbandingan dikumpulkan.
+
+### 5\. Setelah Cmplog: membuat kandidat input
+
+Setelah Bochs selesai menjalankan testcase dalam mode `Cmplog`, kontrol sudah kembali ke Rust.
+
+Kemudian:
+
+```rust
+create_redqueen_inputs(context);
+```
+
+Fungsi ini melakukan:
+
+```text
+cmp_operand_map
+      |
+      v
+remove_loops()
+      |
+      v
+Membuat partner_map
+      |
+      v
+get_encodings()
+      |
+      v
+pattern_search()
+      |
+      v
+get_partner_encodings()
+      |
+      v
+patch_input()
+      |
+      v
+redqueen.queue
+```
+
+Misalnya operand yang ditemukan:
+
+```text
+op1 = 0x41424344
+op2 = 0x11223344
+```
+
+Jika byte `op1` ditemukan dalam input, RedQueen membuat kandidat yang menggantinya dengan representasi byte `op2`, termasuk variasi `op2 + 1` dan `op2 - 1`.
+
+Setelah selesai:
+
+```rust
+context.redqueen.cmp_operand_map.clear();
+```
+
+Data comparison untuk pass tersebut dibersihkan.
+
+Perlu diperhatikan: pada tahap ini RedQueen belum menjalankan kandidat-kandidat tersebut. Ia hanya memasukkannya ke queue.
+
+GitHub
+
+### 6\. Kembali ke fuzz_loop: kandidat RedQueen dijalankan
+
+Setelah `redqueen_pass()` selesai, kontrol kembali ke:
+
+```rust
+if redqueen {
+    redqueen_pass(context)?;
+}
+```
+
+Kemudian loop `fuzz_loop()` berulang dari awal:
+
+```rust
+reset_bochs(context)?;
+
+generate_input(context);
+```
+
+Sekarang `generate_input()` akan memeriksa:
+
+```rust
+if let Some(input) = context.redqueen.queue.pop() {
+    context.mutator.memcpy_input(&input);
+} else {
+    context.mutator.generate_input();
+}
+```
+
+Jika queue berisi kandidat RedQueen:
+
+```text
+redqueen.queue
+      |
+      v
+queue.pop()
+      |
+      v
+mutator.memcpy_input()
+      |
+      v
+insert_fuzzcase()
+      |
+      v
+run_fuzzcase()
+      |
+      v
+resume_bochs()
+      |
+      v
+Bochs menjalankan kandidat
+      |
+      v
+POST_FUZZ_HOOK
+      |
+      v
+Kembali ke Rust
+      |
+      v
+check_coverage()
+```
+
+Dengan demikian, kandidat RedQueen akhirnya diuji menggunakan mekanisme fuzzing normal.
+
+Jika kandidat menemukan coverage baru, input disimpan dan dapat diproses lagi oleh RedQueen.
+
+GitHub
+
+### 7\. Diagram lengkap: Lucid normal + RedQueen
+
+Ini versi lengkap dari diagram awalmu setelah ditambahkan RedQueen.
+
+Inisialisasi Lucid
+
+`main()` → `load_bochs()` → `LucidContext::new()` → `start_bochs()`
+
+Context switch pertama
+
+`context_switch()` → `switch_handler()` → `jump_to_bochs()`
+
+Bochs boot dan snapshot
+
+`cpu_loop()` → `lucid_take_snapshot()` → `TAKE_SNAPSHOT` → `context_switch()` → `take_snapshot()` → `restore_lucid_execution()`
+
+Persiapan fuzzing
+
+`register_input()` → `fuzz_loop()`
+
+A. Fuzzing normal
+
+`reset_bochs()` → `generate_input()` → `insert_fuzzcase()` → `run_fuzzcase()`
+
+Bochs berjalan dalam mode Fuzzing dan kembali melalui POST_FUZZ_HOOK.
+
+B. Pemeriksaan coverage
+
+`check_coverage()` → `fuzzcase_epilogue()`
+
+Jika tidak ada coverage baru: langsung kembali ke awal loop.
+
+Jika ada coverage baru: panggil `redqueen_pass()`.
+
+C. RedQueen pass
+
+1\. `reset_bochs()` + `insert_fuzzcase()`
+
+2\. TraceHash: `input_trace_hash()` → `run_fuzzcase()`
+
+3\. Colorization: pengacakan rentang input → berulang kali reset dan menjalankan Bochs dalam TraceHash
+
+4\. Cmplog: `reset_bochs()` → `insert_fuzzcase()` → `run_fuzzcase()` → `lucid_report_cmps()`
+
+5\. `create_redqueen_inputs()` → `redqueen.queue`
+
+D. Kembali ke awal fuzz_loop
+
+`reset_bochs()` → `generate_input()` → mengambil kandidat dari `redqueen.queue`
+
+Kandidat RedQueen diuji menggunakan jalur fuzzing normal.
+
+### 8\. Hal paling penting: RedQueen menyebabkan Bochs dijalankan berkali-kali
+
+Bandingkan jumlah eksekusi target:
+
+| Kondisi           | Eksekusi Bochs                               |
+| ----------------- | -------------------------------------------- |
+| Fuzzing normal    | 1 kali per testcase                          |
+| TraceHash awal    | 1 kali                                       |
+| Colorization      | Berkali-kali, bergantung pada jumlah rentang |
+| Cmplog            | 1 kali                                       |
+| Kandidat RedQueen | 1 kali per kandidat yang diambil dari queue  |
+
+Jadi RedQueen menambah biaya eksekusi karena satu input yang menemukan coverage baru bisa dianalisis melalui beberapa kali replay Bochs.
+
+Kesimpulan utama: mekanisme context switching Lucid tetap sama. RedQueen hanya menambahkan beberapa sesi eksekusi Bochs dengan `CpuMode` berbeda, kemudian memanfaatkan hasilnya untuk menghasilkan input baru.
+
+Satu detail yang perlu kita telusuri berikutnya adalah sisi C/C++ Bochs: bagaimana `CpuMode::TraceHash` dan `CpuMode::Cmplog` diperiksa ketika instruksi guest dieksekusi, serta bagaimana instruksi perbandingan akhirnya memanggil `lucid_report_cmps()`. Itu akan melengkapi hubungan antara Rust, assembly context switch, dan emulator Bochs.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Kita bedah file `src/redqueen.rs` secara berurutan, khusus untuk commit:
+
+`16d5ff4292e9b3f9c255c1abc7ae2392c2163feb`
+
+Saya sudah memeriksa isi file pada commit tersebut. File ini terdiri dari 675 baris. Kita akan mengikuti urutan kode aslinya, bukan mengambil implementasi dari commit lain.
+
+[Buka redqueen.rs pada commit tersebut](https://github.com/h0mbre/Lucid/blob/16d5ff4292e9b3f9c255c1abc7ae2392c2163feb/src/redqueen.rs?utm_source=chatgpt.com).
+
+### Gambaran alur keseluruhan
+
+Sebelum masuk ke fungsi satu per satu, pahami dulu hubungan antarbagiannya:
+
+A. Menerima data perbandingan
+
+`lucid_report_cmps()` → `update_operands()`
+
+B. Mengetahui byte input yang tidak mengubah jalur
+
+`input_trace_hash()` → `colorize_input()`
+
+C. Mengumpulkan operand
+
+`cmplog_pass()` → `cmp_operand_map`
+
+D. Menghasilkan testcase baru
+
+`remove_loops()` → `get_encodings()` → `process_partners()` → `patch_input()`
+
+E. Menyimpan kandidat
+
+`create_redqueen_inputs()` → `redqueen.queue`
+
+### Bagian 1 — Tipe data Operand dan Encoding (baris 11–80)
+
+Bagian ini mendefinisikan bagaimana RedQueen merepresentasikan nilai yang diperoleh dari instruksi perbandingan.
+
+### 1.1 `enum Operand`
+
+```rust
+enum Operand {
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+}
+```
+
+Artinya operand dapat berukuran:
+
+| Variant | Ukuran |
+| ------- | ------ |
+| U8      | 1 byte |
+| U16     | 2 byte |
+| U32     | 4 byte |
+| U64     | 8 byte |
+
+Misalnya Bochs melaporkan:
+
+```text
+op1 = 0x41424344
+op2 = 0x12345678
+op_size = 32
+```
+
+RedQueen nantinya dapat merepresentasikannya sebagai:
+
+```rust
+Operand::U32(0x41424344)
+Operand::U32(0x12345678)
+```
+
+Mengapa tipe ukuran penting? Karena nilai yang sama dapat memiliki representasi byte berbeda jika ukuran operand berbeda.
+
+### 1.2 `enum Encoding`
+
+```rust
+enum Encoding {
+    ZeroExtend8(u8),
+    ZeroExtend16(u16),
+    ZeroExtend32(u32),
+    ZeroExtend64(u64),
+
+    SignExtend8(i8),
+    SignExtend16(i16),
+    SignExtend32(i32),
+    SignExtend64(i64),
+
+    ZeroReduce8(u8),
+    ZeroReduce16(u16),
+    ZeroReduce32(u32),
+
+    SignReduce8(i8),
+    SignReduce16(i16),
+    SignReduce32(i32),
+
+    // Big-endian variants juga tersedia.
+}
+```
+
+Ini bukan nilai operand baru dari Bochs. Ini adalah representasi alternatif yang akan dicoba ketika mencari operand di dalam input.
+
+Ada tiga konsep:
+
+* ZeroExtend: memperlebar nilai dengan mengisi bit atas menggunakan nol.
+
+* SignExtend: memperlebar nilai dengan mempertahankan tanda bilangan bertanda.
+
+* Reduce: memperkecil nilai dengan mengambil bagian bit yang lebih rendah.
+
+Contoh:
+
+```text
+Nilai awal:
+0x4142 (16 bit)
+
+ZeroExtend32:
+0x00004142
+
+ZeroReduce8:
+0x42
+```
+
+Mengapa perlu banyak encoding?
+
+Misalnya program membandingkan nilai 32-bit, tetapi input hanya menyimpan nilai tersebut dalam bentuk 16-bit. RedQueen mencoba beberapa representasi agar tetap dapat menemukan pola yang cocok.
+
+### 1.3 `to_bytes()`
+
+```rust
+impl Encoding {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match *self {
+            Encoding::ZeroExtend16(val) =>
+                val.to_ne_bytes().to_vec(),
+
+            Encoding::ZeroExtend32(val) =>
+                val.to_ne_bytes().to_vec(),
+
+            // ...
+        }
+    }
+}
+```
+
+Fungsi ini mengubah nilai numerik menjadi deretan byte.
+
+Contoh pada mesin little-endian:
+
+```text
+Nilai:
+0x41424344
+
+to_ne_bytes():
+
+44 43 42 41
+```
+
+Hasilnya dipakai untuk mencari pola byte di dalam input.
+
+Catatan penting: pada varian `Be...`, kode terlebih dahulu menggunakan `to_be()` ketika membuat encoding, lalu `to_ne_bytes()` untuk menghasilkan byte. Jadi, jangan menganggap semua varian `Be` merupakan implementasi byte-order yang terpisah secara abstrak; hasil aktualnya bergantung pada arsitektur host.
+
+Sumber: bagian definisi tipe dan `to_bytes()` pada baris 11–80. GitHub
+
+### Bagian 2 — Struktur Redqueen (baris 83–144)
+
+Ini adalah tempat penyimpanan informasi RedQueen.
+
+### 2.1 Struktur `Redqueen`
+
+```rust
+pub struct Redqueen {
+    cmp_operand_map: HashMap<
+        usize,
+        Vec<(Vec<u8>, Vec<u8>)>
+    >,
+
+    pub queue: Vec<Vec<u8>>,
+}
+```
+
+Ada dua struktur utama.
+
+Pertama: `cmp_operand_map`
+
+Menyimpan operand perbandingan yang dikumpulkan dari Bochs.
+
+Strukturnya:
+
+```text
+HashMap<
+    RIP,
+    [
+        (operand_1, operand_2),
+        (operand_1, operand_2),
+        ...
+    ]
+>
+```
+
+Contoh:
+
+```text
+cmp_operand_map = {
+    0x401000: [
+        (41 42 43 44, 11 22 33 44),
+        (45 46 47 48, 11 22 33 44)
+    ],
+
+    0x401020: [
+        (01 02, FF FF)
+    ]
+}
+```
+
+Key adalah alamat instruksi perbandingan (`RIP`).
+
+Value merupakan kumpulan pasangan operand yang ditemukan pada instruksi tersebut.
+
+Kedua: `queue`
+
+```rust
+pub queue: Vec<Vec<u8>>
+```
+
+Menyimpan input yang sudah dimutasi dan nantinya akan dicoba oleh fuzzer.
+
+Jadi:
+
+* `cmp_operand_map` menyimpan informasi dari eksekusi.
+
+* `queue` menyimpan hasil mutasi berdasarkan informasi tersebut.
+
+### 2.2 `new()`
+
+```rust
+pub fn new() -> Self {
+    Redqueen {
+        cmp_operand_map: HashMap::new(),
+        queue: Vec::new(),
+    }
+}
+```
+
+Hanya menginisialisasi kedua struktur dalam keadaan kosong.
+
+### 2.3 `usize_to_vec()`
+
+```rust
+fn usize_to_vec(value: usize, size: usize) -> Vec<u8> {
+    let num_bytes = size / 8;
+    let mut vec = Vec::new();
+
+    for i in 0..num_bytes {
+        vec.push(((value >> (i * 8)) & 0xFF) as u8);
+    }
+
+    vec
+}
+```
+
+Ini mengubah integer menjadi byte secara eksplisit menggunakan urutan little-endian.
+
+Contoh:
+
+```text
+value = 0x41424344
+size  = 32
+
+i = 0 -> 44
+i = 1 -> 43
+i = 2 -> 42
+i = 3 -> 41
+
+Hasil:
+44 43 42 41
+```
+
+Perhatikan bahwa fungsi ini menggunakan operasi shift, bukan `to_ne_bytes()`. Jadi urutan byte yang dihasilkan di sini secara eksplisit little-endian.
+
+### 2.4 `update_operands()`
+
+```rust
+pub fn update_operands(
+    &mut self,
+    rip: usize,
+    op1: usize,
+    op2: usize,
+    size: usize
+) {
+    let op1 = Self::usize_to_vec(op1, size);
+    let op2 = Self::usize_to_vec(op2, size);
+
+    let operands = self.cmp_operand_map
+        .entry(rip)
+        .or_insert_with(Vec::new);
+
+    if !operands.contains(&(op1.clone(), op2.clone())) {
+        operands.push((op1, op2));
+    }
+}
+```
+
+Alurnya:
+
+* Menerima RIP dan dua operand.
+
+* Mengubah kedua operand menjadi byte.
+
+* Mengambil daftar operand untuk RIP tersebut.
+
+* Memeriksa apakah pasangan sudah ada.
+
+* Jika belum ada, menyimpan pasangan tersebut.
+
+Tujuannya menghindari pasangan operand yang sama tersimpan berulang kali.
+
+### 2.5 `lucid_report_cmps()`
+
+```rust
+pub extern "C" fn lucid_report_cmps(
+    contextp: *mut LucidContext,
+    op1: usize,
+    op2: usize,
+    op_size: usize,
+    rip: usize
+) {
+    if !LucidContext::is_valid(contextp) {
+        mega_panic!("Invalid context\n");
+    }
+
+    let context = LucidContext::from_ptr_mut(contextp);
+
+    context.redqueen.update_operands(
+        rip, op1, op2, op_size
+    );
+}
+```
+
+Ini adalah pintu masuk dari sisi Bochs ke Rust.
+
+Alurnya:
+
+```text
+Bochs
+  |
+  | Melaporkan operand perbandingan
+  v
+lucid_report_cmps()
+  |
+  v
+Validasi LucidContext
+  |
+  v
+update_operands()
+  |
+  v
+cmp_operand_map
+```
+
+Dengan demikian, RedQueen tidak mencari semua instruksi `CMP` sendiri di Rust. Bochs harus terlebih dahulu mengirimkan operand melalui interface ini.
+
+Sumber: baris 83–144. GitHub
+
+### Bagian 3 — Random generator dan TraceHash (baris 146–180)
+
+### 3.1 Fungsi `random()`
+
+```rust
+fn random(seed: &mut usize) -> usize {
+    let curr = *seed;
+
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 43;
+
+    curr
+}
+```
+
+Ini menggunakan algoritma xorshift untuk menghasilkan nilai pseudo-random.
+
+Perhatikan urutannya:
+
+```rust
+let curr = *seed;
+```
+
+Nilai seed saat ini disimpan.
+
+Kemudian seed diubah:
+
+```rust
+*seed ^= *seed << 13;
+*seed ^= *seed >> 17;
+*seed ^= *seed << 43;
+```
+
+Terakhir, fungsi mengembalikan nilai seed yang lama:
+
+```rust
+curr
+```
+
+Nilai random ini nantinya digunakan untuk mengganti byte input ketika proses colorization.
+
+### 3.2 Fungsi `input_trace_hash()`
+
+```rust
+fn input_trace_hash(
+    context: &mut LucidContext
+) -> Result<usize, LucidErr> {
+    let backup = context.cpu_mode;
+
+    context.cpu_mode = CpuMode::TraceHash;
+
+    run_fuzzcase(context)?;
+
+    let hash = context.trace_hash;
+
+    context.trace_hash = 0;
+
+    context.cpu_mode = backup;
+
+    context.coverage.reset();
+
+    Ok(hash)
+}
+```
+
+Fungsi ini menjalankan ulang testcase untuk memperoleh hash jalur eksekusi.
+
+Ada lima langkah:
+
+* Menyimpan CPU mode sebelumnya.
+
+* Mengaktifkan `TraceHash`.
+
+* Menjalankan testcase.
+
+* Mengambil `context.trace_hash`.
+
+* Mengembalikan mode CPU dan membersihkan coverage.
+
+Contohnya:
+
+```text
+Input A
+   |
+   v
+Bochs menjalankan input
+   |
+   v
+TraceHash
+   |
+   v
+Hash = 0x123456
+```
+
+Jika input yang sama dijalankan lagi dengan kondisi awal yang sama, diharapkan trace hash-nya sama.
+
+Penting: TraceHash bukan hash dari isi input. Ini adalah hash dari informasi eksekusi yang dikumpulkan Bochs dalam mode tersebut.
+
+Fungsi ini menjadi dasar colorization.
+
+### Bagian 4 — Colorization (baris 183–263)
+
+Ini salah satu bagian paling penting di file ini.
+
+Tujuannya adalah mengetahui bagian input mana yang bisa diubah tanpa mengubah jalur eksekusi.
+
+Fungsi:
+
+```rust
+fn colorize_input(
+    context: &mut LucidContext,
+    orig_hash: usize
+) -> Result<(), LucidErr>
+```
+
+### 4.1 Menyimpan input awal
+
+```rust
+let mut colorized = context.mutator.input.clone();
+```
+
+`colorized` adalah salinan input yang akan terus diperbarui.
+
+Misalnya:
+
+```text
+Input awal:
+
+ABCDEFGH
+```
+
+### 4.2 Membuat daftar rentang
+
+```rust
+let mut ranges: VecDeque<Range<usize>> = VecDeque::new();
+
+ranges.push_back(0..context.mutator.input.len());
+```
+
+Jika input memiliki panjang 8 byte:
+
+```text
+Input:
+A B C D E F G H
+
+Range:
+0 ---------------- 8
+```
+
+Awalnya seluruh input dianggap satu rentang yang akan dicoba untuk diacak.
+
+### 4.3 Mengacak byte
+
+```rust
+for byte in &mut context.mutator.input[range.clone()] {
+    *byte = random(&mut seed) as u8;
+}
+```
+
+Misalnya input awal:
+
+```text
+ABCDEFGH
+```
+
+Setelah diacak:
+
+```text
+x7k2p9z1
+```
+
+Kemudian input tersebut dijalankan ulang untuk memperoleh trace hash.
+
+```rust
+let new_hash = input_trace_hash(context)?;
+```
+
+### 4.4 Membandingkan trace hash
+
+```rust
+if new_hash == orig_hash {
+    colorized = context.mutator.input.clone();
+}
+```
+
+Jika hash sama, artinya perubahan byte tersebut tidak mengubah trace yang diukur.
+
+Maka input yang sudah diacak dipertahankan.
+
+Sebaliknya:
+
+```rust
+else {
+    if range.end - range.start <= 1 {
+        continue;
+    }
+
+    let middle = range.start
+        + (range.end - range.start) / 2;
+
+    ranges.push_back(range.start..middle);
+    ranges.push_back(middle..range.end);
+}
+```
+
+Jika hash berubah, rentang dibagi menjadi dua untuk diuji secara terpisah.
+
+### 4.5 Contoh alur colorization
+
+Misalnya input terdiri dari 8 byte:
+
+```text
+A B C D E F G H
+```
+
+Percobaan pertama:
+
+```text
+Randomisasi 0..8
+
+x 7 k 2 p 9 z 1
+```
+
+Trace hash berubah.
+
+Maka rentang dibagi:
+
+```text
+0..4
+4..8
+```
+
+Percobaan berikutnya:
+
+```text
+Randomisasi 0..4
+
+x 7 k 2 E F G H
+```
+
+Misalnya hash tetap sama.
+
+Maka hasil ini disimpan sebagai `colorized`.
+
+Selanjutnya:
+
+```text
+Randomisasi 4..8
+
+x 7 k 2 p 9 z 1
+```
+
+Misalnya hash berubah.
+
+Rentang `4..8` dibagi lagi:
+
+```text
+4..6
+6..8
+```
+
+Proses tersebut terus berulang sampai seluruh rentang selesai diuji.
+
+Contoh hasil akhir ilustratif
+
+x
+
+7
+
+k
+
+2
+
+E
+
+F
+
+G
+
+H
+
+Empat byte pertama berhasil diacak tanpa mengubah trace. Empat byte terakhir dipertahankan karena perubahan di sana mengubah trace.
+
+Perlu diluruskan: hasil colorization bukan berarti byte yang diacak pasti tidak digunakan oleh program. Artinya, perubahan tersebut tidak mengubah trace hash yang diukur pada eksekusi itu.
+
+Jadi colorization adalah pendekatan eksperimental untuk menemukan bagian input yang tidak sensitif terhadap jalur eksekusi saat itu, bukan taint tracking yang membuktikan aliran data.
+
+Di akhir fungsi:
+
+```rust
+context.mutator.memcpy_input(&colorized);
+```
+
+Input yang sudah di-colorize dipasang kembali sebagai input aktif.
+
+Sumber: baris 183–263. GitHub
+
+### Bagian 5 — Cmplog pass (baris 265–285)
+
+```rust
+fn cmplog_pass(
+    context: &mut LucidContext
+) -> Result<(), LucidErr> {
+    let backup = context.cpu_mode;
+
+    context.cpu_mode = CpuMode::Cmplog;
+
+    reset_bochs(context)?;
+
+    insert_fuzzcase(context);
+
+    run_fuzzcase(context)?;
+
+    context.cpu_mode = backup;
+
+    context.coverage.reset();
+
+    Ok(())
+}
+```
+
+Setelah colorization, Lucid menjalankan testcase sekali lagi dengan mode `Cmplog`.
+
+Mengapa harus dijalankan ulang?
+
+Karena sekarang input sudah diubah menjadi input colorized. Lucid ingin mengumpulkan operand perbandingan dari eksekusi input tersebut.
+
+Urutannya:
+
+```text
+Input asli
+    |
+    v
+TraceHash
+    |
+    v
+Colorization
+    |
+    v
+Input colorized
+    |
+    v
+Cmplog mode
+    |
+    v
+Bochs menjalankan testcase
+    |
+    v
+lucid_report_cmps()
+    |
+    v
+cmp_operand_map terisi
+```
+
+Perbedaan kedua mode:
+
+| TraceHash                               | Cmplog                            |
+| --------------------------------------- | --------------------------------- |
+| Mengumpulkan informasi untuk hash jalur | Mengumpulkan operand perbandingan |
+| Dipakai untuk colorization              | Dipakai untuk membuat mutasi      |
+
+Pada fungsi ini, `reset_bochs()` memastikan Bochs kembali ke snapshot sebelum testcase dijalankan lagi. `insert_fuzzcase()` memasukkan input colorized ke target.
+
+Sumber: baris 265–285. GitHub
+
+### Bagian 6 — Konversi operand dan menghapus loop (baris 287–359)
+
+### 6.1 `convert_to_u8/u16/u32/u64()`
+
+Contohnya:
+
+```rust
+fn convert_to_u32(bytes: &Vec<u8>) -> u32 {
+    let mut buf = [0u8; 4];
+    let len = 4;
+
+    buf[..len].copy_from_slice(&bytes[..len]);
+
+    u32::from_ne_bytes(buf)
+}
+```
+
+Fungsi ini melakukan kebalikan dari konversi operand sebelumnya: byte diubah kembali menjadi integer.
+
+Kemudian:
+
+```rust
+fn convert_operand(bytes: &Vec<u8>) -> u64 {
+    match bytes.len() {
+        1 => convert_to_u8(bytes) as u64,
+        2 => convert_to_u16(bytes) as u64,
+        4 => convert_to_u32(bytes) as u64,
+        8 => convert_to_u64(bytes),
+        _ => mega_panic!("Bad compare operand size"),
+    }
+}
+```
+
+Semua operand akhirnya dikonversi menjadi `u64` agar lebih mudah dibandingkan.
+
+### 6.2 `remove_loops()`
+
+Ini bagian yang menarik.
+
+```rust
+fn remove_loops(context: &mut LucidContext)
+```
+
+Komentar pada source menjelaskan bahwa fungsi ini mencoba mengidentifikasi perbandingan yang nilainya berubah secara berurutan, seperti perbandingan yang terjadi di dalam loop.
+
+Misalnya sebuah loop melakukan:
+
+```c
+for (int i = 0; i < 10; i++) {
+    if (input[i] == 'A') {
+        // ...
+    }
+}
+```
+
+Instruksi perbandingan yang sama mungkin dilaporkan berkali-kali dengan nilai operand yang meningkat.
+
+Contoh data:
+
+```text
+RIP 0x401000:
+
+Pasangan 1: (0, 10)
+Pasangan 2: (1, 10)
+Pasangan 3: (2, 10)
+Pasangan 4: (3, 10)
+```
+
+Fungsi ini memeriksa operand pertama:
+
+```rust
+if lhs_n == lhs_0 + (operands.len() - 1) as u64 {
+    loop_keys.push(*rip);
+    continue;
+}
+```
+
+Jika:
+
+```text
+lhs_0 = 0
+lhs_n = 3
+jumlah pasangan = 4
+```
+
+Maka:
+
+```text
+3 == 0 + (4 - 1)
+```
+
+Hasilnya benar.
+
+RIP tersebut dianggap sebagai loop comparison dan dimasukkan ke `loop_keys`.
+
+Kemudian pemeriksaan yang sama dilakukan pada operand kedua:
+
+```rust
+if rhs_n == rhs_0 + (operands.len() - 1) as u64 {
+    loop_keys.push(*rip);
+}
+```
+
+Akhirnya:
+
+```rust
+for key in loop_keys {
+    context.redqueen.cmp_operand_map.remove(&key);
+}
+```
+
+Pasangan operand dari RIP tersebut dihapus.
+
+Mengapa perlu?
+
+Karena nilai perbandingan yang berubah terus-menerus akibat iterasi loop biasanya bukan konstanta atau magic value yang ingin dicari RedQueen.
+
+Perlu diingat, ini hanya heuristik. Kode tidak membuktikan bahwa suatu RIP benar-benar berasal dari loop; ia hanya mendeteksi pola kenaikan linear tersebut.
+
+Sumber: baris 287–359. GitHub
+
+### Bagian 7 — Membuat berbagai encoding operand (baris 360–550)
+
+Ini bagian yang menjembatani operand hasil Cmplog dengan byte yang ada di input.
+
+### 7.1 `get_encodings()`
+
+```rust
+fn get_encodings(operand: Operand) -> Vec<Encoding>
+```
+
+Fungsi ini menerima satu operand, lalu menghasilkan beberapa representasi byte yang mungkin.
+
+Contoh operand:
+
+```text
+Operand::U32(0x41424344)
+```
+
+RedQueen mencoba beberapa bentuk:
+
+```text
+32-bit asli:
+44 43 42 41
+
+ZeroReduce16:
+44 43
+
+ZeroReduce8:
+44
+
+ZeroExtend64:
+44 43 42 41 00 00 00 00
+```
+
+Selain itu, ia mencoba bentuk sign extension dan beberapa bentuk big-endian.
+
+Tujuannya bukan mengubah nilai perbandingan secara sembarang, tetapi mencari apakah nilai operand tersebut tersimpan dalam input dengan ukuran atau representasi yang berbeda.
+
+Contoh:
+
+```c
+uint16_t value = read_u16(input);
+
+if (value == 0x4142) {
+    // ...
+}
+```
+
+Nilai perbandingannya bisa muncul sebagai dua byte dalam input, walaupun pada proses perbandingan lain nilai yang dilaporkan bisa berukuran 32 atau 64 bit.
+
+### 7.2 `get_partner_variants()`
+
+```rust
+fn get_partner_variants(
+    value: Operand
+) -> (Operand, Operand, Operand)
+```
+
+Menghasilkan tiga nilai:
+
+```text
+value
+value + 1
+value - 1
+```
+
+Contoh:
+
+```text
+Operand = 0x4142
+
+Variasi:
+0x4142
+0x4143
+0x4141
+```
+
+Kode menggunakan `wrapping_add()` dan `wrapping_sub()`, sehingga operasi tetap berada dalam batas tipe integer.
+
+Mengapa mencoba `+1` dan `-1`?
+
+Karena kondisi program bisa berupa:
+
+```c
+if (value > 0x4142)
+```
+
+atau:
+
+```c
+if (value < 0x4142)
+```
+
+Mengganti dengan nilai pembanding persis belum tentu melewati kondisi. Nilai satu lebih besar atau lebih kecil bisa membantu menemukan jalur lain.
+
+### 7.3 `get_single_encoding()`
+
+Fungsi ini menerima:
+
+* Encoding yang ingin dipertahankan.
+
+* Nilai operand pasangan yang akan dimasukkan.
+
+Kemudian mengubah nilai pasangan tersebut ke jenis encoding yang sama.
+
+Contoh:
+
+```text
+Encoding awal:
+ZeroExtend32(0x41424344)
+
+Nilai partner:
+0x11223344
+
+Hasil:
+ZeroExtend32(0x11223344)
+```
+
+Jadi bentuk encoding tetap sama, tetapi nilainya diganti dengan operand pasangannya.
+
+### 7.4 `get_partner_encodings()`
+
+```rust
+fn get_partner_encodings(
+    encoding: Encoding,
+    value: Operand
+) -> Vec<Encoding>
+```
+
+Fungsi ini menggabungkan dua kegiatan sebelumnya:
+
+* Memperoleh tiga variasi nilai partner.
+
+* Mengubah ketiga nilai tersebut ke bentuk encoding yang sesuai.
+
+Contoh:
+
+```text
+Partner = 0x4142
+
+Variasi:
+0x4142
+0x4143
+0x4141
+
+Jika encoding = ZeroExtend32:
+
+Hasil:
+ZeroExtend32(0x4142)
+ZeroExtend32(0x4143)
+ZeroExtend32(0x4141)
+```
+
+Dengan cara ini RedQueen dapat mencoba beberapa nilai dan representasi tanpa perlu memahami constraint program secara simbolik.
+
+Sumber: baris 360–550. GitHub
+
+### Bagian 8 — Mencari operand di input dan melakukan patch (baris 434–602)
+
+Inilah bagian yang benar-benar menghasilkan input mutasi.
+
+### 8.1 `pattern_search()`
+
+```rust
+fn pattern_search(
+    input: &[u8],
+    bytes: &[u8]
+) -> Vec<usize> {
+    input.windows(bytes.len())
+        .enumerate()
+        .filter_map(|(i, window)| {
+            if window == bytes {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+```
+
+Fungsi ini mencari pola byte di dalam input.
+
+Misalnya:
+
+```text
+Input:
+11 22 33 44 55 66 77 88
+
+Pattern:
+33 44
+```
+
+Hasil:
+
+```text
+Offset = 2
+```
+
+Jika pola muncul lebih dari satu kali, semua offset dikembalikan.
+
+Contoh:
+
+```text
+Input:
+AA BB CC AA BB CC
+
+Pattern:
+AA BB
+
+Hasil:
+Offset 0 dan 3
+```
+
+### 8.2 `patch_input()`
+
+```rust
+fn patch_input(
+    input: &Vec<u8>,
+    offset: usize,
+    patch: &[u8]
+) -> Vec<u8> {
+    let mut new_input = input.clone();
+
+    let end = std::cmp::min(
+        offset + patch.len(),
+        new_input.len()
+    );
+
+    new_input[offset..end]
+        .copy_from_slice(&patch[0..(end - offset)]);
+
+    new_input
+}
+```
+
+Fungsi ini membuat salinan input dan mengganti byte pada offset tertentu.
+
+Contoh:
+
+```text
+Input awal:
+AA BB CC DD EE FF
+
+Offset:
+2
+
+Patch:
+11 22
+
+Input baru:
+AA BB 11 22 EE FF
+```
+
+Fungsi ini tidak mengubah panjang input. Jika patch lebih panjang daripada sisa input, patch dipotong agar tidak melewati batas buffer.
+
+### 8.3 `process_partners()`
+
+Ini fungsi yang menggabungkan pencarian dan patching.
+
+```rust
+fn process_partners(
+    input: &Vec<u8>,
+    k: Operand,
+    v: Operand
+) -> Vec<Vec<u8>>
+```
+
+Parameter:
+
+* `input`: input yang sudah di-colorize.
+
+* `k`: operand yang akan dicari di dalam input.
+
+* `v`: operand pasangan yang akan menggantikan `k`.
+
+Alur kodenya:
+
+```rust
+let k_encodings = get_encodings(k);
+```
+
+Pertama, buat semua representasi operand `k`.
+
+Kemudian:
+
+```rust
+let bytes = enc.to_bytes();
+
+let offsets = pattern_search(input, &bytes);
+```
+
+Cari setiap representasi tersebut dalam input.
+
+Jika tidak ditemukan:
+
+```rust
+if offsets.is_empty() {
+    continue;
+}
+```
+
+Lewati encoding tersebut.
+
+Jika ditemukan:
+
+```rust
+let partner_encs = get_partner_encodings(enc, v);
+```
+
+Buat representasi operand pasangan.
+
+Kemudian duplikasi byte dihilangkan:
+
+```rust
+let mut partner_bytes = HashSet::new();
+
+for partner_enc in partner_encs {
+    partner_bytes.insert(partner_enc.to_bytes());
+}
+```
+
+Terakhir, lakukan patch:
+
+```rust
+for offset in offsets {
+    for partner_byte in &partner_bytes {
+        new_inputs.push(
+            patch_input(input, offset, &partner_byte)
+        );
+    }
+}
+```
+
+### Contoh lengkap `process_partners()`
+
+Misalnya:
+
+```text
+Input:
+11 22 33 44 55 66
+
+k:
+0x4433
+
+v:
+0x8877
+```
+
+Pada mesin little-endian:
+
+```text
+k bytes:
+33 44
+
+v bytes:
+77 88
+```
+
+RedQueen mencari `33 44` dalam input.
+
+Ditemukan:
+
+```text
+Offset = 2
+```
+
+Kemudian membuat variasi partner:
+
+```text
+0x8877
+0x8878
+0x8876
+```
+
+Setelah encoding yang sesuai dibuat, kandidat patch dapat berupa:
+
+```text
+Input 1:
+11 22 77 88 55 66
+
+Input 2:
+11 22 78 88 55 66
+
+Input 3:
+11 22 76 88 55 66
+```
+
+Itulah cara RedQueen menggunakan nilai pembanding yang diamati saat runtime untuk membuat kandidat input.
+
+### Bagian 9 — Membuat partner map dan memasukkan kandidat ke queue (baris 603–649)
+
+Sekarang kita sampai pada fungsi:
+
+```rust
+fn create_redqueen_inputs(context: &mut LucidContext)
+```
+
+Fungsi ini menghubungkan data operand yang dikumpulkan dengan proses mutasi.
+
+### 9.1 Menghapus loop comparison
+
+```rust
+remove_loops(context);
+```
+
+Sebelum memproses operand, data yang dianggap berasal dari loop dibuang.
+
+### 9.2 Membuat `partner_map`
+
+```rust
+let mut partner_map: HashMap<Operand, Operand> =
+    HashMap::new();
+```
+
+Perhatikan contoh yang ada di komentar source:
+
+```text
+(op1, op2) = (0x1337, 0x4142)
+```
+
+Kemudian dibuat dua entry:
+
+```text
+0x1337 -> 0x4142
+0x4142 -> 0x1337
+```
+
+Implementasinya:
+
+```rust
+partner_map.insert(lhs_val, rhs_val);
+partner_map.insert(rhs_val, lhs_val);
+```
+
+Mengapa dua arah?
+
+Karena RedQueen perlu mencoba kedua kemungkinan:
+
+* Jika operand kiri ditemukan di input, ganti dengan operand kanan.
+
+* Jika operand kanan ditemukan di input, ganti dengan operand kiri.
+
+### 9.3 Memproses setiap pasangan
+
+```rust
+for (k, v) in partner_map.iter() {
+    let inputs = process_partners(
+        &context.mutator.input,
+        *k,
+        *v
+    );
+```
+
+Setiap pasangan diproses untuk menghasilkan kandidat baru.
+
+### 9.4 Memasukkan kandidat ke queue
+
+```rust
+for input in inputs {
+    context.redqueen.queue.push(input);
+}
+```
+
+Perhatikan bahwa fungsi ini hanya memasukkan kandidat ke queue.
+
+Ia belum menjalankan testcase baru tersebut.
+
+Eksekusi kandidat dilakukan oleh fuzzer melalui mekanisme `generate_input()` di luar file ini.
+
+Sumber: baris 603–649. GitHub
+
+### Bagian 10 — `redqueen_pass()`: menggabungkan semuanya (baris 650–674)
+
+Ini fungsi utama yang mengorkestrasi seluruh proses RedQueen.
+
+```rust
+pub fn redqueen_pass(
+    context: &mut LucidContext
+) -> Result<(), LucidErr> {
+
+    reset_bochs(context)?;
+
+    insert_fuzzcase(context);
+
+    let trace_hash = input_trace_hash(context)?;
+
+    colorize_input(context, trace_hash)?;
+
+    cmplog_pass(context)?;
+
+    create_redqueen_inputs(context);
+
+    context.redqueen.cmp_operand_map.clear();
+
+    Ok(())
+}
+```
+
+Kita baca baris demi baris.
+
+Langkah 1
+
+```rust
+reset_bochs(context)?;
+```
+
+Mengembalikan Bochs ke snapshot awal agar testcase dapat dijalankan dari kondisi yang konsisten.
+
+Langkah 2
+
+```rust
+insert_fuzzcase(context);
+```
+
+Memasukkan testcase yang sedang diproses.
+
+Langkah 3
+
+```rust
+let trace_hash = input_trace_hash(context)?;
+```
+
+Menjalankan testcase dalam mode TraceHash dan mengambil hash jalur awal.
+
+Langkah 4
+
+```rust
+colorize_input(context, trace_hash)?;
+```
+
+Mencari bagian input yang dapat diubah tanpa mengubah trace hash.
+
+Langkah 5
+
+```rust
+cmplog_pass(context)?;
+```
+
+Menjalankan input colorized dalam mode Cmplog untuk mengumpulkan operand perbandingan.
+
+Langkah 6
+
+```rust
+create_redqueen_inputs(context);
+```
+
+Mencari operand dalam input, menggantinya dengan partner operand, dan membuat kandidat.
+
+Langkah 7
+
+```rust
+context.redqueen.cmp_operand_map.clear();
+```
+
+Menghapus data perbandingan setelah selesai diproses. Ini mencegah data dari pass sebelumnya bercampur dengan pass berikutnya.
+
+GitHub
+
+### Ringkasan fungsi berdasarkan tanggung jawabnya
+
+| Fungsi                   | Tanggung jawab                                         |
+| ------------------------ | ------------------------------------------------------ |
+| Operand                  | Merepresentasikan ukuran operand                       |
+| Encoding                 | Merepresentasikan variasi encoding                     |
+| to_bytes()               | Mengubah encoding menjadi byte                         |
+| update_operands()        | Menyimpan operand dari Bochs                           |
+| lucid_report_cmps()      | Interface Bochs ke Rust                                |
+| random()                 | Menghasilkan byte acak                                 |
+| input_trace_hash()       | Mengambil hash jalur eksekusi                          |
+| colorize_input()         | Mengidentifikasi rentang input yang bisa diacak        |
+| cmplog_pass()            | Mengumpulkan operand perbandingan                      |
+| convert_operand()        | Mengubah byte menjadi integer                          |
+| remove_loops()           | Membuang pola comparison yang diduga berasal dari loop |
+| get_encodings()          | Menghasilkan variasi representasi operand              |
+| get_partner_variants()   | Menghasilkan nilai asli, +1, dan -1                    |
+| pattern_search()         | Mencari operand dalam input                            |
+| patch_input()            | Mengganti byte input                                   |
+| process_partners()       | Menghasilkan input mutasi                              |
+| create_redqueen_inputs() | Membuat partner map dan mengisi queue                  |
+| redqueen_pass()          | Mengorkestrasi seluruh proses                          |
+
+### Hal penting yang perlu kamu pahami dari implementasi ini
+
+Ada tiga batasan yang terlihat langsung dari source:
+
+* RedQueen tidak memahami kondisi program secara semantik. Ia hanya melihat operand runtime dan mencoba mengganti pola byte yang cocok.
+
+* Pencocokan dilakukan berdasarkan byte pattern. Jika operand tidak ditemukan dalam input melalui encoding yang dicoba, tidak ada mutasi yang dihasilkan dari pasangan itu.
+
+* RedQueen tidak menjamin mutasi berhasil melewati branch. Kandidat tetap harus dieksekusi oleh fuzzer dan coverage-nya diperiksa.
+
+Ada satu detail penting lagi: `remove_loops()` menggunakan heuristik kenaikan linear, bukan analisis control-flow untuk membuktikan bahwa instruksi tersebut berada dalam loop.
+
+### Gambaran akhirnya
+
+Jika disederhanakan, RedQueen pada commit ini melakukan:
+
+```text
+INPUT
+  |
+  v
+Jalankan dan hitung TraceHash
+  |
+  v
+Colorization
+  |
+  v
+Kumpulkan operand CMP
+  |
+  v
+Cari operand di dalam input
+  |
+  v
+Ganti operand dengan partner
+  |
+  v
+Buat testcase baru
+  |
+  v
+Masukkan ke RedQueen queue
+  |
+  v
+Fuzzer menguji testcase baru
+```
+
+Menurut saya, langkah berikut yang paling penting adalah menelusuri sisi Bochs: siapa yang memanggil `lucid_report_cmps()`, bagaimana Bochs mengambil nilai operand instruksi, dan bagaimana `CpuMode::Cmplog` mengaktifkan instrumentation tersebut. Dari sana kita bisa memahami bagaimana data dari instruksi CPU benar-benar sampai ke `cmp_operand_map` di Rust.
+
+
+
+
+
+
+
+=============================================
+oke sekarang kita lanjut ke cmpLog dan apa ada hubunganya dengan redqueen coba alur kode dan cara kerjanya
+
+
+Ya. CmpLog mempunyai hubungan langsung dengan RedQueen di Lucid. CmpLog adalah mekanisme untuk merekam operand yang dibandingkan oleh program target, sedangkan RedQueen menggunakan informasi perbandingan tersebut untuk membuat mutasi input yang lebih terarah.
+
+Contohnya, program target mempunyai pemeriksaan:
+
+```c
+if (input == 0x41424344) {
+    // jalur yang ingin ditemukan
+}
+```
+
+Jika fuzzer mengirim nilai acak, kemungkinan menemukan `0x41424344` sangat kecil.
+
+Dengan CmpLog, Bochs dapat merekam bahwa instruksi perbandingan membandingkan operand input dengan `0x41424344`. RedQueen kemudian dapat mencoba mengganti bagian input yang berpengaruh terhadap operand tersebut.
+
+Jadi alur konseptualnya:
+
+```text
+Input fuzzing
+     |
+     v
+Bochs menjalankan target
+     |
+     v
+CmpLog merekam operand comparison
+     |
+     v
+Lucid menyimpan informasi comparison
+     |
+     v
+RedQueen menganalisis hubungan input dan operand
+     |
+     v
+RedQueen membuat input hasil mutasi
+     |
+     v
+Input baru dijalankan kembali
+     |
+     v
+Coverage diperiksa
+```
+
+Sekarang kita bedah implementasi yang terlihat pada `bochs.patch`, lalu hubungkan dengan sisi Rust Lucid.
+
+### 1\. Hubungan CmpLog dengan RedQueen di source code
+
+Kita fokus pada commit:
+
+`5d72653dd3144ea6690adb16695ead7e7a4e3f58`
+
+Ada dua file Rust utama:
+
+* [`src/redqueen.rs`](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/redqueen.rs?utm_source=chatgpt.com)
+
+* [`src/context.rs`](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/context.rs?utm_source=chatgpt.com)
+
+Di `context.rs`, struktur `LucidContext` mempunyai:
+
+```rust
+pub redqueen: Redqueen,
+pub cpu_mode: CpuMode,
+pub fuzzing_stage: FuzzingStage,
+```
+
+Mode CPU didefinisikan sebagai:
+
+```rust
+pub enum CpuMode {
+    Fuzzing = 0,
+    Cmplog = 1,
+    TraceHash = 2,
+}
+```
+
+Sedangkan tahap fuzzer:
+
+```rust
+pub enum FuzzingStage {
+    NotFuzzing,
+    DryRun,
+    Fuzzing,
+    Cmplog,
+    Colorization,
+    Redqueen,
+}
+```
+
+Artinya CmpLog bukan fuzzer terpisah. Ia adalah salah satu mode eksekusi Bochs yang digunakan selama proses RedQueen.
+
+### 2\. Dari Bochs: bagaimana operand comparison direkam?
+
+Dari patch yang kamu kirim, misalnya pada `arith32.cc`:
+
+```cpp
+SET_FLAGS_OSZAPC_SUB_32(op1_32, op2_32, diff_32);
+
+BX_INST_REPORT_CMP(op1_32, op2_32, 32, RIP);
+```
+
+Macro `BX_INST_REPORT_CMP`:
+
+```cpp
+#define BX_INST_REPORT_CMP(op1, op2, size, eip) \
+    do {                                        \
+        if (g_lucid_ctx->cpu_mode == CMPLOG)    \
+            g_lucid_report_cmps(                \
+                g_lucid_ctx,                    \
+                (size_t)(op1),                  \
+                (size_t)(op2),                  \
+                size,                           \
+                (size_t)(eip)                   \
+            );                                  \
+    } while (0)
+```
+
+Perhatikan empat parameter yang dikirim:
+
+| Parameter | Arti                        |
+| --------- | --------------------------- |
+| op1       | Operand pertama             |
+| op2       | Operand kedua               |
+| size      | Lebar operand dalam bit     |
+| eip       | Alamat instruksi comparison |
+
+Misalnya instruksi target melakukan perbandingan:
+
+```asm
+cmp eax, 0x41424344
+```
+
+Jika `EAX` berisi `0x11223344`, Bochs mengirim:
+
+```text
+op1  = 0x11223344
+op2  = 0x41424344
+size = 32
+RIP  = alamat instruksi CMP
+```
+
+Callback hanya melakukan pelaporan jika `cpu_mode == CMPLOG`.
+
+Jadi ketika Bochs sedang menjalankan mode fuzzing biasa, macro ini tidak melaporkan operand.
+
+### 3\. Dari C++ masuk kembali ke Rust
+
+Di `src/redqueen.rs` ada fungsi:
+
+```rust
+pub extern "C" fn lucid_report_cmps(
+    contextp: *mut LucidContext,
+    op1: usize,
+    op2: usize,
+    op_size: usize,
+    rip: usize,
+) {
+    if !LucidContext::is_valid(contextp) {
+        mega_panic!("Invalid context\n");
+    }
+
+    let context = LucidContext::from_ptr_mut(contextp);
+
+    context.redqueen.update_operands(
+        rip,
+        op1,
+        op2,
+        op_size
+    );
+}
+```
+
+Ini adalah callback yang dipanggil oleh C++ Bochs.
+
+Alurnya:
+
+```text
+Bochs arith32.cc
+       |
+       v
+BX_INST_REPORT_CMP()
+       |
+       v
+g_lucid_report_cmps()
+       |
+       v
+lucid_report_cmps()
+       |
+       v
+context.redqueen.update_operands()
+```
+
+Sekarang lihat implementasi `update_operands()`:
+
+```rust
+pub fn update_operands(
+    &mut self,
+    rip: usize,
+    op1: usize,
+    op2: usize,
+    size: usize
+) {
+    let op1 = Self::usize_to_vec(op1, size);
+    let op2 = Self::usize_to_vec(op2, size);
+
+    let operands = self.cmp_operand_map.entry(rip).or_default();
+
+    if !operands.contains(&(op1.clone(), op2.clone())) {
+        operands.push((op1, op2));
+    }
+}
+```
+
+Data disimpan di:
+
+```rust
+cmp_operand_map: HashMap<usize, BytePairList>
+```
+
+Struktur logisnya:
+
+```text
+cmp_operand_map
+   |
+   +-- RIP 0x401000
+   |      |
+   |      +-- (operand_A, operand_B)
+   |      +-- (operand_C, operand_D)
+   |
+   +-- RIP 0x401020
+          |
+          +-- (operand_E, operand_F)
+```
+
+Artinya satu instruksi comparison dapat mempunyai beberapa pasangan operand selama satu eksekusi.
+
+Fungsi `usize_to_vec()` mengubah nilai operand menjadi representasi byte berdasarkan ukurannya.
+
+Contoh:
+
+```text
+op1 = 0x11223344
+size = 32
+
+byte representation:
+44 33 22 11
+```
+
+Ini menggunakan urutan byte native pada mesin x86-64, yaitu little-endian.
+
+GitHub +1
+
+### 4\. Kapan CmpLog dijalankan?
+
+Sekarang kita lihat `cmplog_pass()` di `redqueen.rs`:
+
+```rust
+fn cmplog_pass(
+    context: &mut LucidContext
+) -> Result<(), LucidErr> {
+
+    let backup_stage = context.fuzzing_stage;
+    context.fuzzing_stage = FuzzingStage::Cmplog;
+
+    let backup = context.cpu_mode;
+    context.cpu_mode = CpuMode::Cmplog;
+
+    fuzz_one(context)?;
+
+    context.cpu_mode = backup;
+    context.fuzzing_stage = backup_stage;
+
+    Ok(())
+}
+```
+
+Urutannya:
+
+* Simpan stage sebelumnya.
+
+* Ubah stage menjadi `Cmplog`.
+
+* Ubah mode Bochs menjadi `CpuMode::Cmplog`.
+
+* Jalankan kembali input menggunakan `fuzz_one()`.
+
+* Selama eksekusi, Bochs mengirim operand comparison ke Rust.
+
+* Setelah selesai, pulihkan mode dan stage sebelumnya.
+
+Perhatikan bahwa `fuzz_one()` juga melakukan reset snapshot dan memasukkan input ke target sebelum menjalankan Bochs. Jadi CmpLog melakukan eksekusi ulang terhadap input yang sama, bukan mengambil data comparison dari eksekusi fuzzing sebelumnya.
+
+GitHub +1
+
+### 5\. Mengapa ada tahap Colorization sebelum CmpLog?
+
+Ini bagian yang cukup penting. RedQueen tidak langsung menggunakan operand yang direkam untuk mengganti byte input.
+
+Sebelumnya ia menjalankan:
+
+```rust
+fn input_trace_hash(
+    context: &mut LucidContext
+) -> Result<(usize, FuzzingResult), LucidErr> {
+    let backup_cpu = context.cpu_mode;
+    context.cpu_mode = CpuMode::TraceHash;
+
+    let fuzzing_result = fuzz_one(context)?;
+
+    let hash = context.trace_hash;
+    context.trace_hash = 0;
+
+    context.cpu_mode = backup_cpu;
+
+    Ok((hash, fuzzing_result))
+}
+```
+
+Mode `TraceHash` menghitung hash dari alamat instruksi yang dieksekusi.
+
+Kemudian `colorize_input()` mencoba mengubah byte input secara acak, tetapi mempertahankan trace hash yang sama.
+
+Contoh:
+
+Input awal:
+
+```text
+Offset:  00 01 02 03 04 05 06 07
+Input:   41 42 43 44 11 22 33 44
+```
+
+RedQueen mencoba mengacak seluruh input. Jika trace berubah, ia membagi range menjadi dua. Kemudian mencoba setiap bagian secara bertahap.
+
+Misalnya:
+
+```text
+Range 0..8
+   |
+   v
+Acak seluruh byte
+   |
+   v
+Trace berubah
+   |
+   v
+Bagi menjadi 0..4 dan 4..8
+   |
+   +---- Acak 0..4
+   |        |
+   |        +-- Trace sama -> simpan hasil
+   |
+   +---- Acak 4..8
+            |
+            +-- Trace berubah -> pecah lagi
+```
+
+Tujuannya menemukan bagian input yang bisa diacak tanpa mengubah jalur eksekusi.
+
+Mengapa ini berguna?
+
+Karena ketika nanti RedQueen mencari pola operand di dalam input, ia ingin mengurangi gangguan dari byte yang tidak memengaruhi jalur eksekusi.
+
+Jadi tahapannya:
+
+```text
+Input asli
+    |
+    v
+TraceHash
+    |
+    v
+Colorization
+    |
+    v
+Input colorized
+    |
+    v
+CmpLog
+```
+
+Implementasi `colorize_input()` menggunakan pendekatan pembagian range secara rekursif melalui queue range, bukan benar-benar rekursi fungsi. GitHub +1
+
+### 6\. Bagaimana RedQueen mengubah operand menjadi mutasi input?
+
+Sekarang kita sampai ke inti algoritma RedQueen.
+
+Setelah CmpLog selesai, RedQueen memanggil:
+
+```rust
+create_redqueen_inputs(context);
+```
+
+Fungsi ini pertama-tama memanggil:
+
+```rust
+remove_loops(context);
+```
+
+Tujuannya menghapus comparison yang kemungkinan berasal dari loop counter.
+
+Contoh:
+
+```c
+for (int i = 0; i < 10; i++) {
+    // ...
+}
+```
+
+Jika comparison yang sama menghasilkan nilai:
+
+```text
+0, 1, 2, 3, 4
+```
+
+maka RedQueen memeriksa apakah operand terakhir sama dengan operand pertama ditambah jumlah pasangan dikurangi satu.
+
+Jika pola tersebut cocok, RIP comparison itu dihapus dari `cmp_operand_map`.
+
+Tujuannya menghindari mutasi berdasarkan comparison loop yang tidak terlalu berguna.
+
+### Membuat pasangan operand
+
+Berikut bagian `create_redqueen_inputs()`:
+
+```rust
+let mut partner_map: HashMap<Operand, Operand> = HashMap::new();
+
+for (_rip, operands) in context.redqueen.cmp_operand_map.iter() {
+    for (lhs, rhs) in operands {
+        // Konversi lhs dan rhs menjadi Operand
+
+        partner_map.insert(lhs_val, rhs_val);
+        partner_map.insert(rhs_val, lhs_val);
+    }
+}
+```
+
+Contoh hasil CmpLog:
+
+```text
+Operand A = 0x1337
+Operand B = 0x4142
+```
+
+RedQueen membuat dua pasangan:
+
+```text
+0x1337 -> 0x4142
+0x4142 -> 0x1337
+```
+
+Mengapa dua arah?
+
+Karena RedQueen akan mencari masing-masing nilai dalam input dan mencoba menggantinya dengan nilai pasangannya.
+
+### Mencari pola operand dalam input
+
+Fungsi yang melakukan pencarian adalah:
+
+```rust
+fn pattern_search(input: &[u8], bytes: &[u8]) -> Vec<usize> {
+    input
+        .windows(bytes.len())
+        .enumerate()
+        .filter_map(|(i, window)| {
+            if window == bytes {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+```
+
+Contoh:
+
+```text
+Input:
+11 22 33 44 55 66 77 88
+
+Pola:
+33 44
+
+Hasil:
+Offset 2
+```
+
+RedQueen menemukan offset operand di dalam input.
+
+Setelah menemukan offset, ia membuat kandidat penggantian.
+
+GitHub +1
+
+### 7\. Mengapa ada banyak Encoding?
+
+Misalkan target membandingkan:
+
+```text
+op1 = 0x1337
+op2 = 0x4142
+```
+
+Nilai `0x1337` bisa muncul dalam input dengan representasi berbeda:
+
+```text
+37 13
+```
+
+atau sebagai bagian dari nilai lebih besar:
+
+```text
+37 13 00 00
+```
+
+atau dalam urutan big-endian:
+
+```text
+13 37
+```
+
+Karena itu `get_encodings()` membuat berbagai representasi:
+
+* Zero extension
+
+* Sign extension
+
+* Zero reduction
+
+* Sign reduction
+
+* Big-endian extension
+
+* Big-endian reduction
+
+Selain nilai aslinya, RedQueen juga mencoba variasi nilai pasangannya:
+
+```rust
+fn get_partner_variants(value: Operand)
+    -> (Operand, Operand, Operand)
+```
+
+Contohnya:
+
+```text
+Partner = 0x4142
+
+Variants:
+0x4142
+0x4143
+0x4141
+```
+
+Jadi RedQueen bukan hanya mengganti nilai dengan operand pembanding. Ia juga mencoba nilai satu angka di atas dan di bawahnya.
+
+Kemudian `process_partners()` menggabungkan:
+
+```text
+Encoding operand yang ditemukan
+              +
+Encoding partner
+              |
+              v
+         patch_input()
+              |
+              v
+        Input kandidat
+```
+
+Contoh sederhana:
+
+```text
+Input awal:
+AA BB 37 13 CC DD
+
+Operand ditemukan:
+37 13
+
+Operand partner:
+42 41
+
+Input baru:
+AA BB 42 41 CC DD
+```
+
+Kandidat-kandidat ini masuk ke `test_queue`.
+
+RedQueen juga melakukan deduplikasi berdasarkan hash input. Ia mempertahankan riwayat maksimal 10.000 hash untuk mencegah kandidat yang sama terus dimasukkan.
+
+GitHub +1
+
+### 8\. Bagaimana kandidat RedQueen diuji kembali?
+
+Setelah `create_redqueen_inputs()` selesai, kandidat berada di:
+
+```rust
+context.redqueen.test_queue
+```
+
+Di `context.rs`, fungsi `generate_input()` mengambil kandidat tersebut:
+
+```rust
+fn generate_input(context: &mut LucidContext) {
+    if let Some(input) = context.redqueen.test_queue.pop() {
+        context.mutator.memcpy_input(&input);
+        context.fuzzing_stage = FuzzingStage::Redqueen;
+    } else {
+        context.mutator.mutate_input(&context.corpus);
+        context.fuzzing_stage = FuzzingStage::Fuzzing;
+    }
+}
+```
+
+Jadi RedQueen candidate mendapat prioritas ketika `test_queue` masih berisi input.
+
+Setelah itu `fuzz_loop()` menjalankan:
+
+```rust
+let fuzzing_result = fuzz_one(context);
+```
+
+Hasilnya diperiksa:
+
+```rust
+match fuzzing_result {
+    FuzzingResult::Crash => {
+        handle_crash(context);
+    }
+
+    FuzzingResult::Timeout => {
+        handle_timeout(context);
+    }
+
+    FuzzingResult::NewCoverage => {
+        old_edge_count =
+            handle_new_coverage(context, old_edge_count);
+    }
+
+    _ => (),
+}
+```
+
+Jika kandidat menemukan coverage baru, `handle_new_coverage()` menyimpan input dan memasukkannya ke `process_queue`:
+
+```rust
+context.redqueen.process_queue.push(
+    context.mutator.input.clone()
+);
+```
+
+Kemudian `try_redqueen()` akan mengambil input tersebut dan menjalankan RedQueen pass lagi.
+
+Dengan demikian, RedQueen dapat membentuk rangkaian eksplorasi:
+
+```text
+Input A
+  |
+  v
+CmpLog
+  |
+  v
+Buat kandidat A1, A2, A3
+  |
+  v
+Uji A1, A2, A3
+  |
+  +---- A1 tidak ada coverage baru
+  |
+  +---- A2 menemukan coverage baru
+  |        |
+  |        v
+  |      Simpan A2
+  |        |
+  |        v
+  |      Process queue
+  |        |
+  |        v
+  |      RedQueen pass untuk A2
+  |
+  +---- A3 tidak ada coverage baru
+```
+
+GitHub +1
+
+### 9\. Alur lengkap CmpLog dan RedQueen
+
+### Alur implementasi Lucid
+
+Fuzzing biasa
+
+`fuzz_one()` → Bochs → Coverage
+
+New coverage ditemukan
+
+`handle_new_coverage()`
+
+Input masuk `process_queue`
+
+`redqueen_pass()`
+
+* TraceHash
+
+    `input_trace_hash()`
+
+* Colorization
+
+    `colorize_input()`
+
+* CmpLog
+
+    `cmplog_pass()` mengubah `cpu_mode` menjadi `Cmplog`.
+
+* Record operands
+
+    `lucid_report_cmps()` → `update_operands()`
+
+* Generate mutations
+
+    `create_redqueen_inputs()`
+
+`test_queue`
+
+Kandidat RedQueen siap diuji.
+
+Fuzzing kandidat
+
+`generate_input()` → `fuzz_one()` → Coverage
+
+Coverage baru? Kembali ke process_queue.
+
+### 10\. Contoh konkret dari awal sampai akhir
+
+Misalnya program target:
+
+```c
+int check(char *input) {
+    uint32_t value = *(uint32_t *)input;
+
+    if (value == 0x41424344) {
+        if (input[4] == 'X') {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+```
+
+Input awal:
+
+```text
+11 22 33 44 41 42
+```
+
+Saat Bochs menjalankan target:
+
+```text
+CMP:
+op1 = 0x44332211
+op2 = 0x41424344
+```
+
+CmpLog menyimpan pasangan operand tersebut beserta RIP.
+
+RedQueen kemudian mencari representasi operand dalam input. Karena input berisi:
+
+```text
+11 22 33 44
+```
+
+Ia dapat menemukan pola tersebut dalam urutan little-endian.
+
+Kemudian mencoba menggantinya dengan:
+
+```text
+44 43 42 41
+```
+
+Input hasil mutasi:
+
+```text
+44 43 42 41 41 42
+```
+
+Saat dijalankan ulang, kondisi pertama dapat dilewati. Program sekarang mencapai pemeriksaan kedua:
+
+```c
+if (input[4] == 'X')
+```
+
+Jika kondisi kedua belum terpenuhi, CmpLog dapat merekam perbandingan berikutnya ketika operand tersebut termasuk instruksi yang diinstrumentasikan.
+
+Catatan penting: contoh ini menggambarkan prinsipnya. Patch yang kamu kirim memperlihatkan instrumentation `BX_INST_REPORT_CMP` pada sejumlah operasi aritmetika SUB di `arith8.cc`, `arith16.cc`, `arith32.cc`, dan `arith64.cc`. Kita tidak boleh menganggap semua instruksi `CMP`, `TEST`, atau perbandingan lainnya otomatis tercakup tanpa memeriksa seluruh patch.
+
+### 11\. Perbedaan peran ketiga mekanisme
+
+| Mekanisme | Pertanyaan yang dijawab                                                |
+| --------- | ---------------------------------------------------------------------- |
+| Coverage  | Apakah input mencapai edge baru?                                       |
+| TraceHash | Apakah urutan instruksi yang dieksekusi berubah?                       |
+| CmpLog    | Nilai apa yang dibandingkan target?                                    |
+| RedQueen  | Bagaimana nilai comparison tersebut dimanfaatkan untuk memutasi input? |
+
+Inti yang perlu diingat: CmpLog sendiri tidak membuat input baru. CmpLog hanya mengumpulkan informasi comparison. RedQueen-lah yang menganalisis informasi tersebut, mencari pola operand di input, membuat penggantian byte, lalu menguji kandidat melalui Bochs.
+
+Satu detail menarik untuk pembelajaran berikutnya adalah menelusuri `arith8.cc` sampai `arith64.cc`: kita bisa memetakan tepat instruksi mana yang menghasilkan CmpLog, dan mana yang tidak. Itu akan menjelaskan batas kemampuan CmpLog pada versi Lucid ini.
+

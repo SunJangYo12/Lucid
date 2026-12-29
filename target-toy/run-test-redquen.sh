@@ -1,0 +1,1 @@
+../target/release/lucid --verbose --input-max-size 10096 --input-signature 0x13371337133713371338133813381338 --output-dir z --bochs-image ../lucid_bochs --bochs-args -f bochsrc_nogui.txt -q -r lucid_snapshot

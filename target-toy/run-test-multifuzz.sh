@@ -1,0 +1,1 @@
+../target/release/lucid --fuzzers 2 --verbose --input-max-size 1096 --input-signature 0x13371337133713371338133813381338 --output-dir z --bochs-image ./emulator/bochs_dirty --bochs-args -f bochsrc_nogui.txt -q -r lucid_snapshot

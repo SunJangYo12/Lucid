@@ -1,0 +1,91 @@
+Memproses selama 8s
+
+Bagian File I/O pada checkout `eabf94ab86f77ecbfb451414c81596f41ce28583` membahas bagaimana Lucid meniru operasi file yang diminta Bochs.
+
+Intinya, Lucid tidak ingin Bochs melakukan operasi file langsung ke filesystem host. Sebaliknya, Lucid menyiapkan file yang diperlukan lebih dahulu, menyimpan isinya di memori, lalu menyediakan `FileTable` untuk menangani permintaan Bochs.
+
+### 1\. Konsep FileTable
+
+Di blog, struktur utamanya ditunjukkan seperti ini:
+
+```rust
+#[derive(Clone)]
+pub struct FileTable {
+    files: Vec<File>,
+}
+```
+
+Artinya, `FileTable` merupakan kumpulan objek `File`.
+
+Setiap file memiliki metadata dan isi:
+
+```rust
+pub struct File {
+    fd: i32,
+    path: String,
+    contents: Vec<u8>,
+    cursor: usize,
+}
+```
+
+Peran setiap field:
+
+| Field    | Fungsi                    |
+| -------- | ------------------------- |
+| fd       | Identitas file descriptor |
+| path     | Nama atau path file       |
+| contents | Isi file dalam memori     |
+| cursor   | Posisi pembacaan saat ini |
+
+Contohnya, ketika Bochs membaca file, Lucid bisa mengambil data dari `contents` dan menggeser `cursor`, tanpa harus membaca filesystem host lagi.
+
+### 2\. Bagaimana file disiapkan?
+
+Blog menggunakan `.bochsrc` sebagai contoh.
+
+Alurnya:
+
+* Lucid membaca argumen `--bochsrc-path`.
+
+* Lucid mengambil path `.bochsrc` dari argumen tersebut.
+
+* Lucid membaca file menggunakan fungsi `read()`.
+
+* Isi file dimasukkan ke objek `File`.
+
+* Objek tersebut dimasukkan ke `FileTable`.
+
+Contoh dari blog:
+
+```rust
+let bochsrc_file = File {
+    fd: 3,
+    path: ".bochsrc".to_string(),
+    contents: data.clone(),
+    cursor: 0,
+};
+
+Ok(FileTable {
+    files: vec![bochsrc_file],
+})
+```
+
+Jadi, ketika Bochs mulai berjalan, file konfigurasi sudah tersedia dalam memori Lucid.
+
+### 3\. Apa yang perlu kita telusuri di checkout?
+
+Ada beberapa bagian yang penting untuk memahami implementasinya:
+
+* `FileTable::new()` — persiapan file sebelum Bochs berjalan.
+
+* `FileTable::open()` — menangani permintaan membuka file.
+
+* `FileTable::read()` — membaca isi file.
+
+* `FileTable::close()` — menangani penutupan file.
+
+* `lucid_syscall()` — menghubungkan syscall Bochs dengan FileTable.
+
+Catatan penting: Saya belum berhasil mengambil isi repository pada commit tersebut secara langsung, jadi saya tidak akan menganggap potongan kode blog di atas pasti identik dengan checkout `eabf94a`.
+
+Kalau kamu kirim isi `src/file.rs` (atau nama file yang berisi `FileTable`) dan bagian syscall terkait dari checkout itu, kita bisa telusuri persis alurnya: mulai dari `main()`, inisialisasi `FileTable`, sampai Bochs memanggil `open()` dan `read()`.

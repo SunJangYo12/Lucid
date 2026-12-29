@@ -1,0 +1,378 @@
+Pada bagian mmap, inti pembahasannya adalah bagaimana Lucid menangani permintaan alokasi memori dari Bochs tanpa membiarkan Bochs meminta memori langsung kepada kernel Linux.
+
+Ini penting karena Bochs berjalan di dalam proses Lucid, tetapi Lucid ingin mengontrol seluruh alokasi memori Bochs agar lingkungan sandbox tetap terisolasi.
+
+Ada dua hal yang perlu dibedakan:
+
+* `mmap` milik Linux: system call untuk memetakan area memori ke address space proses.
+
+* `mmap` yang diminta Bochs: permintaan dari program sandbox yang harus ditangani oleh syscall handler Lucid.
+
+Tujuan Lucid adalah membuat permintaan tersebut dikelola oleh MMU buatan Lucid, bukan diteruskan begitu saja ke kernel host.
+
+### 1\. Mengapa Lucid membutuhkan MMU?
+
+Bochs membutuhkan memori dinamis ketika berjalan. Misalnya:
+
+* `brk()` untuk memperbesar atau mengubah area heap.
+
+* `mmap()` untuk meminta area memori baru.
+
+* `munmap()` untuk melepas area memori.
+
+Kalau setiap permintaan langsung diteruskan ke Linux host, Lucid akan kehilangan kendali atas alokasi memori tersebut. Ini juga menyulitkan snapshot dan restore karena alamat serta kondisi memori bisa berubah selama fuzzing.
+
+Solusi penulis adalah membuat struktur `Mmu` yang menyimpan informasi area memori Bochs.
+
+Di checkout `eabf94ab86f77ecbfb451414c81596f41ce28583`, strukturnya ada di `src/mmu.rs`:
+
+```rust
+pub struct Mmu {
+    pub map_base: usize,
+    pub map_length: usize,
+
+    pub brk_base: usize,
+    pub brk_size: usize,
+    pub curr_brk: usize,
+
+    pub mmap_base: usize,
+    pub mmap_size: usize,
+    pub curr_mmap: usize,
+    pub next_mmap: usize,
+}
+```
+
+Ada dua pool utama:
+
+| Pool      | Fungsi                               |
+| --------- | ------------------------------------ |
+| brk pool  | Memori yang digunakan melalui brk()  |
+| mmap pool | Memori yang digunakan melalui mmap() |
+
+`curr_brk` dan `next_mmap` berfungsi sebagai penanda posisi alokasi saat ini. GitHub +1
+
+### 2\. Bagaimana pool memori dibuat?
+
+Perhatikan konstanta di `src/mmu.rs`:
+
+```rust
+const DEFAULT_BRK_SIZE: usize = MEGABYTE;
+const DEFAULT_MMAP_SIZE: usize = MEGABYTE * 512;
+```
+
+Artinya, Lucid menyiapkan:
+
+* 1 MB untuk `brk`.
+
+* 512 MB untuk `mmap`.
+
+Kemudian `Mmu::new()` melakukan satu pemanggilan `mmap` ke Linux host:
+
+```rust
+let result = unsafe {
+    libc::mmap(
+        map_address as *mut libc::c_void,
+        length,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
+        -1,
+        0,
+    )
+};
+```
+
+Perhatikan: ini adalah pemanggilan `mmap` dari sisi Lucid sendiri, bukan syscall `mmap` yang diminta Bochs.
+
+Lucid meminta kernel host menyediakan satu blok memori besar. Blok tersebut kemudian dibagi menjadi dua bagian.
+
+Gambaran layout memori MMU
+
+`map_base`
+
+Awal blok
+
+brk pool
+
+### 1 MB
+
+`brk_base` sampai `brk_base + brk_size`
+
+mmap pool
+
+### 512 MB
+
+`mmap_base` sampai `mmap_base + mmap_size`
+
+`map_base + map_length`Akhir blok
+
+Dengan cara ini, Lucid sudah memiliki area memori yang bisa digunakan Bochs. Tidak perlu meminta kernel host melakukan alokasi baru setiap kali Bochs memanggil `mmap()` atau `brk()`.
+
+GitHub
+
+### 3\. Bagaimana syscall mmap ditangani?
+
+Sekarang masuk ke bagian yang paling penting, yaitu `src/syscall.rs`.
+
+Handler syscall mengenali `mmap` melalui nomor syscall:
+
+```rust
+// mmap
+0x9 => {
+    if a1 == 0 {
+        let result = context.mmu.do_mmap(a2, a3, a4, a5, a6);
+
+        match result {
+            Ok(_) => (),
+            Err(e) => {
+                let err_msg = format!("Invalid mmap request: {}", e);
+                fault!(contextp, LucidErr::from(&err_msg));
+            }
+        }
+
+        return context.mmu.curr_mmap as u64;
+    }
+
+    // ...
+}
+```
+
+Pada ABI syscall x86-64, argumennya adalah:
+
+| Variabel | Argumen mmap |
+| -------- | ------------ |
+| a1       | addr         |
+| a2       | length       |
+| a3       | prot         |
+| a4       | flags        |
+| a5       | fd           |
+| a6       | offset       |
+
+Ada dua jalur yang perlu diperhatikan.
+
+Jalur A: alamat NULL
+
+Misalnya Bochs meminta:
+
+```c
+mmap(NULL, 4096,
+     PROT_READ | PROT_WRITE,
+     MAP_PRIVATE | MAP_ANONYMOUS,
+     -1, 0);
+```
+
+Karena `addr == NULL`, Lucid menjalankan:
+
+```rust
+context.mmu.do_mmap(a2, a3, a4, a5, a6);
+```
+
+Fungsi `do_mmap()` tidak memanggil Linux `mmap` lagi. Ia hanya mengelola alokasi dari pool yang sudah tersedia.
+
+### 4\. Apa yang dilakukan `do_mmap()`?
+
+Berikut bagian penting dari `src/mmu.rs`:
+
+```rust
+pub fn do_mmap(
+    &mut self,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: usize,
+    offset: usize,
+) -> Result<(), &str> {
+    // Page-align the len
+    let len = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+
+    // Check capacity
+    if len + self.next_mmap > self.mmap_base + self.mmap_size {
+        return Err("OOM");
+    }
+
+    // Validate arguments
+    if prot as i32 != libc::PROT_READ | libc::PROT_WRITE {
+        return Err("bad `prot` value");
+    }
+
+    if flags as i32 != libc::MAP_PRIVATE | libc::MAP_ANONYMOUS {
+        return Err("bad `flags` value");
+    }
+
+    if fd as i64 != -1 {
+        return Err("`fd` value != -1");
+    }
+
+    if offset != 0 {
+        return Err("`offset` != 0");
+    }
+
+    self.curr_mmap = self.next_mmap;
+    self.next_mmap = self.curr_mmap + len;
+
+    Ok(())
+}
+```
+
+Ada empat pekerjaan utama:
+
+A. Menyesuaikan ukuran ke page boundary
+
+```rust
+let len = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+```
+
+Misalnya Bochs meminta 5000 byte. Dengan ukuran page 4096 byte, Lucid membulatkannya menjadi 8192 byte.
+
+B. Memeriksa kapasitas pool
+
+```rust
+if len + self.next_mmap > self.mmap_base + self.mmap_size
+```
+
+Jika alokasi melewati batas pool 512 MB, permintaan ditolak.
+
+C. Memeriksa parameter
+
+Untuk saat ini, Lucid hanya menerima:
+
+* `PROT_READ | PROT_WRITE`
+
+* `MAP_PRIVATE | MAP_ANONYMOUS`
+
+* `fd = -1`
+
+* `offset = 0`
+
+Jadi, belum semua jenis `mmap` Linux didukung.
+
+D. Menggeser posisi alokasi
+
+```rust
+self.curr_mmap = self.next_mmap;
+self.next_mmap = self.curr_mmap + len;
+```
+
+Misalkan:
+
+```text
+mmap_base = 0x10000000
+mmap_size = 512 MB
+next_mmap = 0x10000000
+```
+
+Bochs meminta 4096 byte.
+
+Hasilnya:
+
+```text
+curr_mmap = 0x10000000
+next_mmap = 0x10001000
+```
+
+Lucid mengembalikan:
+
+```rust
+return context.mmu.curr_mmap as u64;
+```
+
+Jadi Bochs memperoleh alamat `0x10000000`.
+
+Perhatikan bahwa tidak ada alokasi baru oleh kernel di sini. Alamat tersebut berasal dari blok memori yang sebelumnya sudah dipetakan oleh `Mmu::new()`.
+
+GitHub +1
+
+### 5\. Bagaimana jika alamat mmap tidak NULL?
+
+Jalur kedua:
+
+```rust
+if !context.mmu.in_brk(a1) {
+    fault!(contextp, LucidErr::from("Invalid mmap request"));
+}
+
+// We have a brk pool address to mmap, which amounts to a NOP
+a1 as u64
+```
+
+Ini menangani permintaan dengan alamat tertentu (fixed address).
+
+Misalnya:
+
+```c
+mmap(0x10000000, 4096, ...);
+```
+
+Lucid memeriksa apakah alamat tersebut berada di dalam `brk pool`.
+
+* Jika berada di dalam `brk pool`, Lucid langsung mengembalikan alamat tersebut.
+
+* Jika berada di luar `brk pool`, Lucid memanggil `fault!`.
+
+Mengapa disebut NOP?
+
+Karena area memorinya sebenarnya sudah dipetakan sebelumnya. Lucid tidak perlu melakukan pemetaan baru.
+
+### 6\. Bagaimana dengan munmap dan brk?
+
+Penulis juga menangani dua syscall lainnya.
+
+munmap
+
+```rust
+0xB => {
+    // Right now, we don't re-use memory, return success
+    0
+}
+```
+
+Saat ini, `munmap` hanya mengembalikan sukses. Memori tidak benar-benar dilepaskan dan tidak digunakan kembali.
+
+brk
+
+```rust
+0xC => {
+    if context.mmu.update_brk(a1).is_err() {
+        fault!(contextp, LucidErr::from("Invalid brk"));
+    }
+
+    context.mmu.curr_brk as u64
+}
+```
+
+`brk` mengubah posisi program break di dalam pool `brk`.
+
+Jadi, `brk` dan `mmap` memiliki mekanisme alokasi yang berbeda, tetapi keduanya menggunakan satu blok memori besar yang dikelola MMU Lucid. GitHub +1
+
+### 7\. Keseluruhan alur
+
+Bochs meminta mmap()
+
+Melalui wrapper syscall Musl
+
+`lucid_syscall()`
+
+`src/syscall.rs`, syscall nomor 0x9
+
+Pemeriksaan alamat
+
+Apakah `addr` NULL?
+
+NULL
+
+`do_mmap()`
+
+Validasi dan geser `next_mmap`
+
+Non-NULL
+
+`in_brk()`
+
+Periksa alamat dalam brk pool
+
+Kembalikan alamat memori ke Bochs
+
+Kesimpulan: MMU ini bukan implementasi lengkap MMU hardware. Ini adalah pengelola alokasi memori dinamis untuk Bochs. Lucid menyediakan pool terlebih dahulu, kemudian mengelola permintaan `brk` dan `mmap` dengan menggeser pointer alokasi.
+
+Satu hal yang perlu kamu perhatikan untuk pembahasan berikutnya: `Mmu` juga memiliki fungsi `restore()` di `src/mmu.rs`. Fungsi ini menyalin kembali metadata alokasi dari MMU snapshot. Dengan demikian, setelah fuzzing satu input selesai, posisi alokasi dapat dikembalikan ke kondisi awal. Data memori fisiknya sendiri ditangani oleh mekanisme snapshot yang berbeda.
+
+Sumber kode yang kita gunakan: [Lucid – checkout eabf94a, direktori src](https://github.com/h0mbre/Lucid/tree/eabf94ab86f77ecbfb451414c81596f41ce28583/src?utm_source=chatgpt.com).

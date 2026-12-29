@@ -1,0 +1,2170 @@
+Pada bagian ini, alurnya adalah Bochs mendeteksi setiap percabangan, menghitung hash dari pasangan alamat PC, lalu menambah counter pada coverage map milik Lucid.
+
+Ada dua callback yang penting: `bx_instr_cnear_branch_taken()` dan `bx_instr_cnear_branch_not_taken()`. Keduanya mencatat edge, baik ketika branch diambil maupun ketika eksekusi berlanjut ke instruksi berikutnya.
+
+Berikut kode yang ditampilkan langsung dalam blog Lucid Snapshots, Code-Coverage, and Fuzzing. The Human Machine Interface
+
+### 1\. Bochs mendeteksi percabangan
+
+Kode callback-nya:
+
+```cpp
+void bx_instr_cnear_branch_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint64_t hash = dbj2_hash(
+        branch_eip,
+        new_eip
+    );
+
+    update_coverage_map(hash);
+}
+
+void bx_instr_cnear_branch_not_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint64_t hash = dbj2_hash(
+        branch_eip,
+        new_eip
+    );
+
+    update_coverage_map(hash);
+}
+```
+
+Perhatikan bahwa kedua fungsi melakukan hal yang sama. Perbedaannya adalah kapan Bochs memanggilnya:
+
+| Callback                          | Kondisi                                                      |
+| --------------------------------- | ------------------------------------------------------------ |
+| bx_instr_cnear_branch_taken()     | Branch diambil, PC berpindah ke target                       |
+| bx_instr_cnear_branch_not_taken() | Branch tidak diambil, PC melanjutkan ke instruksi berikutnya |
+
+Contohnya:
+
+```asm
+0x1000: cmp eax, 10
+0x1003: jne 0x2000
+0x1005: mov ebx, 1
+```
+
+Jika `eax != 10`:
+
+```text
+branch_eip = 0x1003
+new_eip    = 0x2000
+```
+
+Bochs memanggil callback `taken`.
+
+Jika `eax == 10`:
+
+```text
+branch_eip = 0x1003
+new_eip    = 0x1005
+```
+
+Bochs memanggil callback `not_taken`.
+
+Dengan demikian, keduanya menghasilkan pasangan alamat yang berbeda.
+
+### 2\. Hash pasangan alamat PC
+
+Sekarang lihat fungsi `dbj2_hash()`:
+
+```cpp
+static inline uint32_t dbj2_hash(
+    uint64_t src,
+    uint64_t dst
+) {
+    if (!g_lucid_ctx)
+        return 0;
+
+    uint32_t hash = 5381;
+
+    hash = ((hash << 5) + hash) + (uint32_t)(src);
+    hash = ((hash << 5) + hash) + (uint32_t)(dst);
+
+    return hash & (
+        g_lucid_ctx->coverage_map_size - 1
+    );
+}
+```
+
+Kita pecah menjadi tiga tahap.
+
+Tahap A — Inisialisasi hash
+
+```cpp
+uint32_t hash = 5381;
+```
+
+Nilai awal hash adalah 5381.
+
+Tahap B — Masukkan alamat PC pertama
+
+```cpp
+hash = ((hash << 5) + hash) + (uint32_t)(src);
+```
+
+Operasi:
+
+```text
+(hash << 5) + hash
+```
+
+sama dengan:
+
+```text
+hash * 33
+```
+
+Jadi secara matematis:
+
+hash = hash \\times 33 + src
+
+Tahap C — Masukkan alamat PC tujuan
+
+```cpp
+hash = ((hash << 5) + hash) + (uint32_t)(dst);
+```
+
+Menjadi:
+
+hash = hash \\times 33 + dst
+
+Hasilnya merupakan hash yang dipengaruhi oleh kedua alamat PC.
+
+Tahap D — Batasi indeks coverage map
+
+```cpp
+return hash & (coverage_map_size - 1);
+```
+
+Ukuran coverage map pada blog adalah 65.536 byte.
+
+65536 = 2^{16}
+
+Karena itu:
+
+```cpp
+hash & 0xFFFF
+```
+
+mengambil 16 bit terendah dari hash sehingga hasilnya selalu berada pada rentang indeks 0–65535.
+
+Ini juga berarti dua edge berbeda bisa menghasilkan indeks yang sama (hash collision).
+
+### 3\. Menambah counter pada coverage map
+
+Setelah memperoleh indeks hash, Bochs memanggil:
+
+```cpp
+static inline void update_coverage_map(uint64_t hash) {
+    if (!g_lucid_ctx)
+        return;
+
+    // Get the address of the coverage map
+    uint8_t *map_addr =
+        g_lucid_ctx->coverage_map_addr;
+
+    // Mark this as hit
+    map_addr[hash]++;
+
+    // If it's been rolled-over to zero, make it one
+    if (map_addr[hash] == 0) {
+        map_addr[hash] = 1;
+    }
+}
+```
+
+Perhatikan dua field dalam `g_lucid_ctx`:
+
+* `coverage_map_addr`: alamat awal coverage map yang dibuat di sisi Rust.
+
+* `coverage_map_size`: ukuran coverage map, yaitu 65.536 byte.
+
+Misalnya hasil hash adalah `0x1234`.
+
+```text
+coverage_map_addr
+       |
+       v
++------+------+------+------+------+
+|  0   |  1   | ...  |  0   |  0   |
++------+------+------+------+------+
+                       ^
+                       |
+                 index 0x1234
+```
+
+Saat edge tersebut dieksekusi:
+
+```cpp
+map_addr[0x1234]++;
+```
+
+Jika sebelumnya nilainya 0, sekarang menjadi 1.
+
+Jika edge yang sama dieksekusi lagi, nilainya menjadi 2, kemudian 3, dan seterusnya.
+
+Bagian ini:
+
+```cpp
+if (map_addr[hash] == 0) {
+    map_addr[hash] = 1;
+}
+```
+
+menangani overflow `uint8_t`. Jika counter mencapai 255 lalu bertambah, nilainya kembali menjadi 0. Kode tersebut mengubahnya menjadi 1 agar edge yang pernah dieksekusi tidak terlihat seperti belum pernah dieksekusi.
+
+### 4\. Bagaimana Rust membaca coverage map?
+
+Di sisi Rust, blog memperlihatkan struktur berikut:
+
+```rust
+const COVERAGE_MAP_SIZE: usize = 65536;
+
+#[derive(Clone)]
+#[repr(C)]
+pub struct CoverageMap {
+    pub curr_map: Vec<u8>,
+    history_map: Vec<u8>,
+    curr_map_addr: *const u8,
+}
+```
+
+Fungsinya:
+
+| Field         | Kegunaan                                                  |
+| ------------- | --------------------------------------------------------- |
+| curr_map      | Counter hasil eksekusi testcase saat ini                  |
+| history_map   | Catatan coverage terbaik dari seluruh testcase sebelumnya |
+| curr_map_addr | Alamat curr_map yang diberikan kepada Bochs               |
+
+Perhatikan hubungan kedua sisi:
+
+Sisi Lucid — Rust
+
+`CoverageMap.curr_map`
+
+Array 65.536 byte di memory Lucid
+
+Alamat curr_map diberikan ke Bochs
+
+Sisi Bochs — C++
+
+`g_lucid_ctx->coverage_map_addr`
+
+Menunjuk ke array curr_map yang sama
+
+Callback branch memperbarui counter
+
+`map_addr[hash]++`
+
+Kembali ke Rust
+
+`CoverageMap::update()`
+
+Membandingkan curr_map dengan history_map
+
+Dengan cara ini, Bochs dapat memperbarui coverage map secara langsung selama emulasi. Lucid tidak perlu meminta Bochs mengirim daftar alamat branch satu per satu.
+
+### 5\. Setelah satu testcase selesai: `CoverageMap::update()`
+
+Di Rust, Lucid mengelompokkan counter menjadi bucket:
+
+```rust
+#[inline(always)]
+fn bucket(hitcount: u8) -> u8 {
+    match hitcount {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4..=7 => 8,
+        8..=15 => 16,
+        16..=31 => 32,
+        32..=127 => 64,
+        128..=255 => 128,
+    }
+}
+```
+
+Mengapa perlu bucket?
+
+Misalnya sebuah edge dieksekusi 100 kali pada testcase pertama dan 101 kali pada testcase berikutnya. Perbedaan tersebut biasanya tidak terlalu berarti untuk panduan fuzzing.
+
+Keduanya masuk bucket yang sama:
+
+```text
+100 → bucket 64
+101 → bucket 64
+```
+
+Namun:
+
+```text
+1    → bucket 1
+100  → bucket 64
+```
+
+Perbedaan ini dianggap penting.
+
+Kemudian `update()` membandingkan kedua map:
+
+```rust
+pub fn update(&mut self) -> (bool, usize) {
+    let mut new_coverage = false;
+    let mut edge_count = 0;
+
+    self.curr_map.iter_mut()
+        .zip(self.history_map.iter_mut())
+        .for_each(|(curr, hist)| {
+
+            if *curr > 0 {
+                let bucket = CoverageMap::bucket(*curr);
+
+                if *hist < bucket {
+                    *hist = bucket;
+                    new_coverage = true;
+                }
+
+                *curr = 0;
+            }
+        });
+
+    if new_coverage {
+        self.history_map.iter().for_each(|&hist| {
+            if hist > 0 {
+                edge_count += 1;
+            }
+        });
+    }
+
+    (new_coverage, edge_count)
+}
+```
+
+Urutannya:
+
+* Baca counter setiap indeks `curr_map`.
+
+* Jika counter lebih dari nol, ubah menjadi bucket.
+
+* Bandingkan dengan nilai pada `history_map`.
+
+* Jika bucket sekarang lebih tinggi, perbarui history dan tandai `new_coverage`.
+
+* Kosongkan counter saat ini agar siap digunakan testcase berikutnya.
+
+* Jika ada coverage baru, hitung jumlah indeks yang pernah memiliki coverage dalam `history_map`.
+
+Perlu dicatat: `edge_count` adalah jumlah indeks map yang pernah terisi, bukan jumlah edge unik yang dijamin benar. Hash collision dapat membuat beberapa edge berbeda memakai indeks yang sama.
+
+### 6\. Alur lengkap dari Bochs sampai input masuk corpus
+
+Sekarang kita gabungkan dengan `fuzz_loop()` yang sebelumnya kita bahas.
+
+* `restore_snapshot()`
+
+    Lucid mengembalikan memory Bochs ke kondisi awal.
+
+* `generate_input()`
+
+    Mutator membuat testcase baru.
+
+* Salin input ke guest
+
+    Input dimasukkan ke `input_buf_addr`.
+
+* `resume_bochs()`
+
+    Lucid melakukan context switch ke Bochs.
+
+* Guest menjalankan testcase
+
+    Bochs menjalankan instruksi dan menemukan branch.
+
+    `bx_instr_cnear_branch_taken()`
+
+    atau
+
+    `bx_instr_cnear_branch_not_taken()`
+
+    Kedua callback menghitung hash pasangan PC dan memperbarui `curr_map`.
+
+* `xchg bx,bx`
+
+    Hook mengembalikan kontrol dari Bochs ke Lucid.
+
+* `coverage.update()`
+
+    Counter dikelompokkan menjadi bucket dan dibandingkan dengan `history_map`.
+
+* Keputusan corpus
+
+    Jika `new_coverage == true` dan testcase bukan crash, input disimpan oleh mutator.
+
+* Iterasi berikutnya
+
+    Kembali ke `restore_snapshot()`.
+
+Jadi, ada dua pekerjaan yang berbeda:
+
+* Bochs (C++): mendeteksi edge saat instruksi branch dieksekusi dan menambah counter di `curr_map`.
+
+* Lucid (Rust): setelah testcase selesai, memeriksa apakah edge tersebut memberikan coverage baru dan memutuskan apakah input perlu disimpan ke corpus.
+
+Sumber kode yang ditampilkan penulis: [Lucid — Snapshots, Code-Coverage, and Fuzzing](https://h0mbre.github.io/Lucid_Snapshots_Coverage/?utm_source=chatgpt.com).
+
+Catatan untuk checkout `36396bfaf0ec005c424cb8eb3148112db564d91d`: kode di atas adalah kode yang dipublikasikan dalam blog. Jangan langsung menganggap setiap baris identik dengan file pada commit tersebut sebelum membandingkan patch Bochs dan file Rust-nya. Poin penting yang perlu kita verifikasi berikutnya adalah bagaimana kedua callback Bochs tersebut dihubungkan ke instrumentasi branch dalam build Lucid.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Ya, bucket mempunyai hubungan langsung dengan kalimat tersebut. Bahkan, bucket merupakan mekanisme yang digunakan Lucid untuk merepresentasikan frekuensi eksekusi setiap edge tanpa harus membedakan setiap angka hitungan secara persis.
+
+Mari kita hubungkan keduanya.
+
+### 1\. Ada dua jenis informasi coverage
+
+Penulis ingin mengetahui dua hal:
+
+A. Apakah edge pernah dilewati? (Binary Coverage)
+
+Contohnya:
+
+| Edge | Jumlah eksekusi | Informasi       |
+| ---- | --------------- | --------------- |
+| A    | 0               | Tidak ditemukan |
+| B    | 1               | Ditemukan       |
+| C    | 100             | Ditemukan       |
+
+Pada binary coverage, edge B dan C dianggap sama karena keduanya pernah dieksekusi.
+
+B. Seberapa sering edge dilewati? (Frequency Coverage)
+
+Sekarang kita mempertimbangkan jumlah eksekusi:
+
+| Edge | Jumlah eksekusi |
+| ---- | --------------- |
+| A    | 0               |
+| B    | 1               |
+| C    | 100             |
+| D    | 100.000         |
+
+Informasi ini lebih kaya karena fuzzer dapat membedakan testcase yang menghasilkan frekuensi eksekusi berbeda.
+
+### 2\. Hubungannya dengan bucket
+
+Lucid menggunakan bucket untuk mengelompokkan frekuensi tersebut.
+
+Contoh pemetaan bucket:
+
+| Jumlah hit | Bucket |
+| ---------- | ------ |
+| 0          | 0      |
+| 1          | 1      |
+| 2          | 2      |
+| 3          | 4      |
+| 4–7        | 8      |
+| 8–15       | 16     |
+| 16–31      | 32     |
+| 32–127     | 64     |
+| 128–255    | 128    |
+
+Misalnya satu edge memiliki frekuensi berikut:
+
+Contoh perubahan frekuensi edge
+
+Testcase A
+
+1 kali → bucket 1
+
+Testcase B
+
+3 kali → bucket 4
+
+Testcase C
+
+10 kali → bucket 16
+
+Testcase D
+
+100 kali → bucket 64
+
+Artinya, Lucid tidak hanya mengetahui bahwa edge pernah dilewati, tetapi juga mengetahui perubahan kelas frekuensinya.
+
+### 3\. Bagaimana bucket memberikan feedback ke fuzzer?
+
+Misalkan `history_map` menyimpan bucket tertinggi yang pernah ditemukan.
+
+Pada testcase pertama:
+
+```text
+Edge A:
+curr_map    = 1
+bucket      = 1
+history_map = 0
+```
+
+Karena bucket 1 lebih besar dari history 0:
+
+```rust
+if *hist < bucket {
+    *hist = bucket;
+    new_coverage = true;
+}
+```
+
+Lucid menemukan coverage baru.
+
+Kemudian testcase berikutnya menghasilkan:
+
+```text
+Edge A:
+curr_map    = 100
+bucket      = 64
+history_map = 1
+```
+
+Karena 64 lebih besar dari 1:
+
+```text
+history_map = 64
+new_coverage = true
+```
+
+Input tersebut juga dianggap memberikan coverage baru, meskipun edge-nya sama.
+
+Namun, jika testcase berikutnya menghasilkan:
+
+```text
+Edge A:
+curr_map    = 110
+bucket      = 64
+history_map = 64
+```
+
+Tidak ada perubahan bucket.
+
+```text
+64 == 64
+new_coverage = false
+```
+
+Input tersebut tidak memberikan feedback coverage baru melalui edge ini.
+
+### 4\. Hubungan dengan loop fuzzing Lucid
+
+Alurnya menjadi seperti ini:
+
+Bochs menjalankan testcase
+
+Edge dieksekusi
+
+`map_addr[hash]++`
+
+curr_map menyimpan hit count
+
+CoverageMap::update()
+
+Mengubah hit count menjadi bucket
+
+Bandingkan dengan history_map
+
+Bucket meningkat
+
+Simpan input ke corpus
+
+Bucket sama
+
+Tidak ada coverage baru
+
+### 5\. Mengapa tidak menyimpan frekuensi secara persis?
+
+Karena tujuan fuzzer bukan membuat laporan statistik frekuensi yang presisi. Tujuannya adalah mendapatkan feedback yang cukup untuk memilih input yang menghasilkan perilaku eksekusi berbeda.
+
+Bucket membuat frekuensi menjadi kelas-kelas:
+
+* 100 dan 110 dianggap setara.
+
+* 100 dan 200 bisa dianggap berbeda.
+
+* 1 dan 100 juga dianggap berbeda.
+
+Dengan demikian, perubahan frekuensi yang cukup signifikan bisa menjadi alasan untuk mempertahankan testcase.
+
+Kesimpulannya: kalimat penulis menjelaskan tujuan frequency coverage, sedangkan bucket adalah cara Lucid mengimplementasikan tujuan tersebut. Binary coverage hanya menjawab "edge pernah dilewati atau tidak", sementara bucket memberikan informasi tambahan tentang seberapa sering edge tersebut dilewati.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Jumlah hit berasal dari counter pada `coverage_map` yang dinaikkan setiap kali Bochs mendeteksi edge (pasangan PC) dieksekusi.
+
+Jadi, bukan Rust yang menghitung jumlah hit satu per satu. Bochs (C++) yang memperbarui counter selama guest berjalan.
+
+### 1\. Dari callback branch Bochs
+
+Ketika instruksi percabangan dieksekusi, Bochs memanggil salah satu callback:
+
+```cpp
+void bx_instr_cnear_branch_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint64_t hash = dbj2_hash(branch_eip, new_eip);
+    update_coverage_map(hash);
+}
+```
+
+Callback tersebut menghitung indeks berdasarkan pasangan alamat:
+
+```text
+(branch_eip, new_eip)
+```
+
+Kemudian memanggil `update_coverage_map()`.
+
+### 2\. Counter hit dinaikkan di sini
+
+```cpp
+static inline void update_coverage_map(uint64_t hash) {
+    if (!g_lucid_ctx)
+        return;
+
+    uint8_t *map_addr = g_lucid_ctx->coverage_map_addr;
+
+    map_addr[hash]++;
+
+    if (map_addr[hash] == 0) {
+        map_addr[hash] = 1;
+    }
+}
+```
+
+Perhatikan baris:
+
+```cpp
+map_addr[hash]++;
+```
+
+Inilah sumber jumlah hit.
+
+Contohnya, edge `(0x1000, 0x2000)` menghasilkan hash `0x1234`.
+
+Setiap kali edge tersebut dieksekusi:
+
+Counter untuk indeks `0x1234`
+
+Eksekusi ke-1
+
+### 1
+
+Eksekusi ke-2
+
+### 2
+
+Eksekusi ke-3
+
+### 3
+
+Eksekusi ke-4
+
+### 4
+
+Eksekusi ke-5
+
+### 5
+
+Setiap pemanggilan callback menambah counter satu kali.
+
+Dengan demikian, jika edge yang sama dilewati 100 kali, counter-nya menjadi 100 (selama belum overflow).
+
+### 3\. Kapan counter di-reset?
+
+Setelah testcase selesai, Bochs mengembalikan kontrol ke Lucid.
+
+Kemudian `fuzz_loop()` menjalankan:
+
+```rust
+let coverage_results = context.coverage.update();
+```
+
+Di dalam `CoverageMap::update()`:
+
+```rust
+if *curr > 0 {
+    let bucket = CoverageMap::bucket(*curr);
+
+    if *hist < bucket {
+        *hist = bucket;
+        new_coverage = true;
+    }
+
+    *curr = 0;
+}
+```
+
+Baris:
+
+```rust
+*curr = 0;
+```
+
+mengosongkan counter untuk iterasi berikutnya.
+
+Sementara `history_map` tidak dikosongkan, karena menyimpan informasi coverage terbaik yang pernah ditemukan.
+
+### 4\. Alur lengkap
+
+Bochs mengeksekusi edge
+
+`dbj2_hash(branch_eip, new_eip)`
+
+`map_addr[hash]++`
+
+Menghitung jumlah hit selama testcase
+
+Testcase selesai
+
+`xchg bx,bx` → kembali ke Lucid
+
+`CoverageMap::update()`
+
+Hit count → bucket → bandingkan history
+
+`*curr = 0`
+
+Counter siap untuk testcase berikutnya
+
+Contoh sederhana:
+
+* Testcase A melewati edge X sebanyak 10 kali → hit count 10.
+
+* Setelah selesai, Lucid mengubahnya menjadi bucket 16 dan mengosongkan counter.
+
+* Testcase B melewati edge X sebanyak 20 kali → hit count 20.
+
+* Bucket menjadi 32.
+
+* Karena bucket meningkat dari 16 menjadi 32, Lucid menganggap testcase B memberikan feedback coverage baru.
+
+Jadi, jumlah hit adalah hasil akumulasi `map_addr[hash]++` selama satu iterasi fuzzing, bukan jumlah total sejak fuzzer pertama kali berjalan.
+
+
+
+
+
+
+
+
+Baik. Kita lanjut mempelajari repository Lucid pada commit:
+
+Repository: [h0mbre/Lucid](https://github.com/h0mbre/Lucid?utm_source=chatgpt.com) Commit: `5d72653dd3144ea6690adb16695ead7e7a4e3f58`
+
+Fokus pembahasan:
+
+* RedQueen – bagaimana input diubah untuk melewati pemeriksaan operand.
+
+* Coverage – bagaimana Lucid mengetahui input menghasilkan jalur eksekusi baru.
+
+* Bochs instrumentation – bagaimana perbandingan operand dilaporkan ke Lucid.
+
+* Snapshot execution – bagaimana target dijalankan ulang dalam mode TraceHash dan Cmplog.
+
+* Queue management – bagaimana kandidat RedQueen masuk kembali ke proses fuzzing normal.
+
+Kita akan mengikuti source code, bukan hanya menjelaskan konsep. Saya akan mempertahankan alur snapshot dan context switching yang sudah kita pelajari sebelumnya.
+
+### 1\. Struktur implementasi pada commit ini
+
+Commit `5d72653` memiliki perubahan cukup besar: 17 file, dengan 2.165 penambahan dan 940 penghapusan baris. Judul commit-nya adalah Added mutator, corpus, config, timeouts. GitHub
+
+File yang paling penting untuk penelitian kita:
+
+| File            | Tanggung jawab                                             |
+| --------------- | ---------------------------------------------------------- |
+| src/redqueen.rs | Colorization, Cmplog, operand matching, pembuatan kandidat |
+| src/coverage.rs | Coverage map dan deteksi coverage baru                     |
+| src/context.rs  | Fuzzing loop, eksekusi input, snapshot, context switching  |
+| src/mutator.rs  | Penyimpanan dan perubahan input                            |
+| src/snapshot.rs | Snapshot memory                                            |
+| src/main.rs     | Inisialisasi seluruh komponen                              |
+
+Source: [Source tree commit 5d72653](https://github.com/h0mbre/Lucid/tree/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src?utm_source=chatgpt.com).
+
+### 2\. Memahami coverage terlebih dahulu
+
+Kita mulai dari `src/coverage.rs`, karena RedQueen menggunakan informasi eksekusi untuk menentukan apakah perubahan input masih mengikuti jalur eksekusi yang sama.
+
+Ada tiga variabel utama:
+
+```rust
+const COVERAGE_MAP_SIZE: usize = 65536;
+
+pub struct CoverageMap {
+    pub curr_map: Vec<u8>,
+    history_map: Vec<u8>,
+    curr_map_addr: *const u8,
+}
+```
+
+Sumber: [coverage.rs](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/coverage.rs?utm_source=chatgpt.com).
+
+Fungsi masing-masing:
+
+* `curr_map`: hitungan eksekusi yang ditulis oleh Bochs.
+
+* `history_map`: catatan coverage yang sudah ditemukan sebelumnya.
+
+* `curr_map_addr`: alamat memory `curr_map` yang diberikan kepada Bochs.
+
+Perhatikan bahwa ukuran map adalah 65.536 byte atau 64 KiB.
+
+### 2.1. Bucket hit count
+
+Fungsi `bucket()` (baris 25–38) mengelompokkan jumlah eksekusi ke dalam kategori:
+
+| Hit count | Bucket |
+| --------- | ------ |
+| 0         | 0      |
+| 1         | 1      |
+| 2         | 2      |
+| 3         | 4      |
+| 4–7       | 8      |
+| 8–15      | 16     |
+| 16–31     | 32     |
+| 32–127    | 64     |
+| 128–255   | 128    |
+
+Ini mengikuti pendekatan AFL-style hit-count bucketing.
+
+Mengapa perlu bucket?
+
+Misalnya suatu edge sebelumnya dieksekusi satu kali. Input baru membuat edge tersebut dieksekusi empat kali.
+
+Walaupun edge-nya sama, bucket berubah dari `1` menjadi `8`. Lucid menganggap perubahan tersebut sebagai coverage baru.
+
+### 2.2. Fungsi update_coverage()
+
+Bagian terpenting berada di baris 52–79:
+
+```rust
+pub fn update_coverage(&mut self) -> bool {
+    let mut new_coverage = false;
+
+    self.curr_map
+        .iter_mut()
+        .zip(self.history_map.iter_mut())
+        .for_each(|(curr, hist)| {
+            if *curr > 0 {
+                let bucket = CoverageMap::bucket(*curr);
+
+                if *hist < bucket {
+                    *hist = bucket;
+                    new_coverage = true;
+                }
+
+                *curr = 0;
+            }
+        });
+
+    new_coverage
+}
+```
+
+Alurnya:
+
+* Membaca setiap byte `curr_map`.
+
+* Mengubah hit count menjadi bucket.
+
+* Membandingkan bucket dengan `history_map`.
+
+* Jika bucket lebih besar, memperbarui history.
+
+* Mengembalikan `true` jika menemukan coverage baru.
+
+* Mengosongkan `curr_map` untuk iterasi berikutnya.
+
+Contoh sederhana:
+
+Simulasi satu edge
+
+History sebelumnya
+
+### 1
+
+Bucket lama
+
+Eksekusi sekarang
+
+### 5
+
+Hit count saat ini
+
+Bucket baru 8
+
+History diperbarui
+
+1 → 8
+
+update_coverage() mengembalikan true.
+
+Hal penting: coverage di sini bukan sekadar menghitung berapa banyak basic block yang dijalankan. Yang dilacak adalah hit-count map yang disediakan untuk instrumentasi Bochs.
+
+### 3\. Hubungan coverage dengan RedQueen
+
+Sekarang kita hubungkan `coverage.rs` dengan `context.rs`.
+
+Ada tiga fungsi penting:
+
+* `fuzz_one()` — `context.rs:1017`
+
+* `handle_new_coverage()` — `context.rs:976`
+
+* `try_redqueen()` — `context.rs:1079`
+
+### 3.1. fuzz_one()
+
+Ketika satu input dijalankan, Lucid melakukan:
+
+```rust
+reset_bochs(context)?;
+insert_fuzzcase(context);
+run_fuzzcase(context)?;
+```
+
+Kemudian hasil eksekusi diperiksa:
+
+```rust
+if context.crash == 1 {
+    fuzzing_result = FuzzingResult::Crash;
+}
+else if context.timeout == 1 {
+    fuzzing_result = FuzzingResult::Timeout;
+}
+else if context.coverage.update_coverage() {
+    fuzzing_result = FuzzingResult::NewCoverage;
+}
+```
+
+Artinya, `fuzz_one()` merupakan jalur eksekusi bersama yang digunakan oleh fuzzing normal maupun RedQueen.
+
+Perhatikan urutannya: reset snapshot, masukkan input, jalankan Bochs, lalu periksa hasilnya. GitHub +1
+
+### 3.2. handle_new_coverage()
+
+Ini bagian yang sangat penting:
+
+```rust
+context.corpus.save_input(&context.mutator.input);
+
+context.redqueen
+    .process_queue
+    .push(context.mutator.input.clone());
+```
+
+Ketika input menemukan coverage baru:
+
+* Input disimpan ke corpus.
+
+* Input dimasukkan ke `process_queue`.
+
+* Input tersebut nantinya dianalisis oleh RedQueen.
+
+Jadi, RedQueen tidak memproses seluruh input secara sembarangan. Ia mendapatkan input yang berhasil menemukan coverage baru.
+
+### 3.3. Dua queue yang berbeda
+
+Di `redqueen.rs:95–109`, terdapat dua queue:
+
+`process_queue`
+
+Input untuk dianalisis
+
+Input yang berhasil menemukan coverage baru.
+
+RedQueen processing
+
+TraceHash → Colorization → Cmplog → Operand matching
+
+`test_queue`
+
+Kandidat untuk diuji
+
+Input hasil modifikasi RedQueen.
+
+Fuzzing normal melalui `fuzz_one()`
+
+Ada detail penting: `fuzz_loop()` memprioritaskan `process_queue` sebelum membuat input baru. Sementara `generate_input()` mengambil kandidat dari `test_queue` terlebih dahulu sebelum meminta mutator menghasilkan input biasa. GitHub
+
+Dengan demikian, RedQueen terintegrasi ke dalam loop fuzzing utama, bukan berjalan sebagai fuzzer terpisah.
+
+### 4\. Mekanisme RedQueen: TraceHash dan Colorization
+
+Sekarang kita masuk ke `redqueen.rs`.
+
+### 4.1. input_trace_hash()
+
+Source: `redqueen.rs:179–197`.
+
+Fungsi ini mengubah CPU mode menjadi:
+
+```rust
+context.cpu_mode = CpuMode::TraceHash;
+let fuzzing_result = fuzz_one(context)?;
+let hash = context.trace_hash;
+context.trace_hash = 0;
+context.cpu_mode = backup_cpu;
+```
+
+Tujuannya adalah memperoleh hash dari execution trace input.
+
+Misalnya:
+
+```text
+Input A:
+  check_header()
+  check_length()
+  parse_packet()
+  process_packet()
+
+TraceHash = 0x12345678
+```
+
+Jika input dimodifikasi tetapi masih menghasilkan trace hash yang sama, perubahan tersebut tidak mengubah trace yang diamati.
+
+Catatan: ini adalah hash trace, bukan hash isi input.
+
+### 4.2. colorize_input()
+
+Source: `redqueen.rs:201–294`.
+
+Ini salah satu bagian terpenting RedQueen.
+
+Tujuannya adalah mencari byte input yang tidak memengaruhi execution trace.
+
+Misalnya input awal:
+
+```text
+Offset:  00 01 02 03 04 05 06 07
+Input :  41 42 43 44 45 46 47 48
+ASCII :   A  B  C  D  E  F  G  H
+```
+
+Lucid mencoba mengganti sebagian byte dengan nilai acak.
+
+Contoh:
+
+```text
+Input awal:
+41 42 43 44 45 46 47 48
+
+Ubah seluruh input:
+A7 19 83 22 11 56 99 31
+
+TraceHash berubah
+```
+
+Berarti belum semua byte bisa diubah.
+
+Kemudian range dibagi:
+
+```text
+0..8
+ ├── 0..4
+ └── 4..8
+```
+
+Misalnya `0..4` bisa diubah tanpa mengubah trace, tetapi `4..8` tidak bisa.
+
+Lucid menyimpan perubahan yang berhasil dan membagi range yang gagal menjadi lebih kecil.
+
+Tujuannya adalah mengisolasi bagian input yang memengaruhi alur eksekusi.
+
+Mengapa ini diperlukan?
+
+Karena RedQueen ingin mengidentifikasi byte yang benar-benar berpengaruh terhadap conditional comparison. Byte yang tidak memengaruhi trace dapat diacak agar tidak mengganggu proses pencarian operand.
+
+### 5\. Cmplog: mengambil operand dari instruksi compare
+
+Setelah colorization selesai, Lucid menjalankan:
+
+```rust
+fn cmplog_pass(context: &mut LucidContext) -> Result<(), LucidErr> {
+    let backup_stage = context.fuzzing_stage;
+    context.fuzzing_stage = FuzzingStage::Cmplog;
+
+    let backup = context.cpu_mode;
+    context.cpu_mode = CpuMode::Cmplog;
+
+    fuzz_one(context)?;
+
+    context.cpu_mode = backup;
+    context.fuzzing_stage = backup_stage;
+
+    Ok(())
+}
+```
+
+Source: `redqueen.rs:295–314`.
+
+Di sinilah Bochs menjalankan target dalam mode Cmplog.
+
+Ada callback penting:
+
+```rust
+pub extern "C" fn lucid_report_cmps(
+    contextp: *mut LucidContext,
+    op1: usize,
+    op2: usize,
+    op_size: usize,
+    rip: usize,
+)
+```
+
+Fungsi ini menerima:
+
+* `op1`: operand pertama.
+
+* `op2`: operand kedua.
+
+* `op_size`: ukuran operand.
+
+* `rip`: alamat instruksi compare.
+
+Kemudian operand disimpan melalui:
+
+```rust
+context.redqueen.update_operands(
+    rip, op1, op2, op_size
+);
+```
+
+Hasilnya disimpan dalam struktur:
+
+```rust
+cmp_operand_map: HashMap<usize, BytePairList>
+```
+
+Contoh konseptual:
+
+```text
+RIP 0x401234:
+    operand1 = 0x4142
+    operand2 = 0x1337
+
+RIP 0x401250:
+    operand1 = 0x1234
+    operand2 = 0x5678
+```
+
+Artinya, Lucid mengetahui nilai yang dibandingkan oleh target pada alamat instruksi tersebut.
+
+Perlu dibedakan: callback Rust ini adalah penerima operand. Implementasi instrumentasi instruksi compare di sisi C++ Bochs merupakan bagian yang perlu kita telusuri tersendiri. GitHub +1
+
+### 6\. Operand matching dan patching
+
+Ini bagian yang membuat RedQueen menarik.
+
+Misalnya input berisi:
+
+```text
+41 42 43 44 45 46
+```
+
+Sementara Bochs melaporkan:
+
+```text
+operand1 = 0x4241
+operand2 = 0x1337
+```
+
+Lucid mencoba menemukan representasi byte operand pertama di dalam input.
+
+### 6.1. get_encodings()
+
+Fungsi ini menghasilkan berbagai representasi operand:
+
+* Zero extension
+
+* Sign extension
+
+* Zero reduction
+
+* Sign reduction
+
+* Big-endian encoding
+
+Misalnya operand `0x4142` dapat dicari menggunakan beberapa representasi ukuran berbeda.
+
+### 6.2. pattern_search()
+
+```rust
+fn pattern_search(input: &[u8], bytes: &[u8]) -> Vec<usize>
+```
+
+Fungsi ini mencari pola byte operand di dalam input dan mengembalikan semua offset yang cocok.
+
+### 6.3. process_partners()
+
+Fungsi ini melakukan pekerjaan utama:
+
+* Menghasilkan encoding operand pertama.
+
+* Mencari encoding tersebut di input.
+
+* Mengambil nilai operand pasangannya.
+
+* Membuat variasi nilai pasangan (`value`, `value + 1`, `value - 1`).
+
+* Mengganti byte pada offset yang ditemukan.
+
+Contoh:
+
+```text
+Input awal:
+41 42 43 44
+
+Operand ditemukan:
+41 42
+
+Operand partner:
+37 13
+
+Kandidat:
+37 13 43 44
+38 13 43 44
+36 13 43 44
+```
+
+Contoh ini hanya ilustrasi little-endian; implementasi sebenarnya juga mencoba berbagai encoding.
+
+### 6.4. Deduplication
+
+Lucid tidak ingin terus memasukkan kandidat yang sama.
+
+Ia menggunakan:
+
+```rust
+hash_set: HashSet<u64>,
+hash_queue: VecDeque<u64>
+```
+
+Dengan batas:
+
+```rust
+const HASH_SET_SIZE: usize = 10_000;
+```
+
+Jika hash kandidat sudah ada, kandidat dilewati. Jika penuh, hash tertua dikeluarkan.
+
+Kandidat yang lolos dimasukkan ke `test_queue`. GitHub
+
+### 7\. Keseluruhan alur RedQueen
+
+Fungsi utama `redqueen_pass()` berada di akhir `redqueen.rs`:
+
+```rust
+pub fn redqueen_pass(
+    context: &mut LucidContext
+) -> Result<(), LucidErr> {
+
+    let (trace_hash, _fuzzing_result) =
+        input_trace_hash(context)?;
+
+    colorize_input(context, trace_hash)?;
+
+    cmplog_pass(context)?;
+
+    create_redqueen_inputs(context);
+
+    context.redqueen.cmp_operand_map.clear();
+
+    Ok(())
+}
+```
+
+Alur eksekusi berdasarkan source code
+
+* Input menemukan coverage baru
+
+    `handle_new_coverage()`
+
+* Masuk process_queue
+
+    Input menunggu dianalisis.
+
+* TraceHash
+
+    `input_trace_hash()`
+
+* Colorization
+
+    `colorize_input()`
+
+* Cmplog
+
+    `cmplog_pass()`
+
+* Operand matching dan patching
+
+    `create_redqueen_inputs()`
+
+* Masuk test_queue
+
+    Kandidat siap diuji.
+
+* Diuji melalui fuzz_one()
+
+    Snapshot dipulihkan dan kandidat dimasukkan ke target.
+
+Sumber utama: [redqueen.rs](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/redqueen.rs?utm_source=chatgpt.com) dan [context.rs](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/context.rs?utm_source=chatgpt.com).
+
+### 8\. Bagian yang perlu kita telusuri lebih dalam
+
+Menurut saya, ada satu hal yang sangat penting dan belum kita bongkar sepenuhnya: bagaimana Bochs menghasilkan coverage dan bagaimana instruksi compare memanggil `lucid_report_cmps()`.
+
+Kita sudah mengetahui sisi Rust:
+
+| Mekanisme         | Lokasi              |
+| ----------------- | ------------------- |
+| Coverage map      | coverage.rs         |
+| CPU mode          | context.rs:155–162  |
+| TraceHash         | redqueen.rs:179–197 |
+| Cmplog            | redqueen.rs:295–314 |
+| Compare callback  | redqueen.rs:147–163 |
+| Context switching | context.rs:803–835  |
+
+Saya mengusulkan urutan pembelajaran berikut:
+
+* Bochs TraceHash instrumentation — bagaimana setiap PC atau edge berkontribusi terhadap `trace_hash`.
+
+* Bochs coverage instrumentation — bagaimana Bochs menulis ke `curr_map`, termasuk cara menentukan indeks map.
+
+* Bochs Cmplog instrumentation — instruksi compare apa saja yang dideteksi dan bagaimana operand dikirim ke callback Rust.
+
+* Snapshot restoration — memastikan setiap percobaan RedQueen dimulai dari kondisi target yang sama.
+
+Pertanyaan penelitian paling penting: ketika `CpuMode::TraceHash` atau `CpuMode::Cmplog` diubah di Rust, bagian mana di Bochs yang membaca perubahan tersebut dan mengubah perilaku eksekusi CPU?
+
+Saya sarankan kita mulai dari nomor 1: menelusuri implementasi TraceHash di source code Bochs sampai menemukan instruksi yang memperbarui `context.trace_hash`. Ini akan menghubungkan pemahaman coverage dan RedQueen dengan mekanisme internal emulator.
+
+
+
+
+============================
+curr_map isinya apa, apakah dikumpulkan dari bochs lalu dikirim ke struktur global lucidContext supaya rust lucid bisa membaca? coba alur kodenya gimana mulai dari bochs
+
+Memproses selama 13s
+
+Ya, pemahamanmu benar. Bahkan ada detail arsitektur yang cukup menarik: Bochs menulis langsung ke buffer milik Rust melalui pointer memory. Tidak ada proses pengiriman data atau penyalinan array dari Bochs ke Rust setelah eksekusi.
+
+Kita telusuri dari awal berdasarkan commit `5d72653dd3144ea6690adb16695ead7e7a4e3f58`.
+
+### 1\. Apa isi `curr_map`?
+
+Di `src/coverage.rs`:
+
+```rust
+const COVERAGE_MAP_SIZE: usize = 65536;
+
+pub struct CoverageMap {
+    pub curr_map: Vec<u8>,
+    history_map: Vec<u8>,
+    curr_map_addr: *const u8,
+}
+```
+
+Artinya:
+
+* `curr_map`: 65.536 elemen bertipe `u8`.
+
+* `history_map`: 65.536 elemen untuk menyimpan riwayat coverage.
+
+* `curr_map_addr`: alamat memory buffer `curr_map` yang digunakan Bochs.
+
+Jadi, `curr_map` bukan berisi daftar alamat instruksi atau daftar PC.
+
+Isinya adalah hit-count map, yaitu kumpulan counter byte yang diperbarui selama eksekusi target.
+
+Contoh ilustrasi:
+
+```text
+curr_map[0] = 0
+curr_map[1] = 1
+curr_map[2] = 0
+curr_map[3] = 4
+curr_map[4] = 2
+curr_map[5] = 0
+...
+curr_map[65535] = 0
+```
+
+Nilai tersebut menunjukkan slot coverage yang terisi dan frekuensi hit-nya. Pemetaan dari eksekusi ke indeks slot dilakukan oleh instrumentasi Bochs.
+
+Sumber: [coverage.rs](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/coverage.rs?utm_source=chatgpt.com).
+
+### 2\. Alur memory: Rust membuat buffer, Bochs mendapatkan alamatnya
+
+Perhatikan implementasi `CoverageMap::new()`:
+
+```rust
+pub fn new() -> Self {
+    let curr_map = vec![0u8; COVERAGE_MAP_SIZE];
+
+    let curr_map_addr = curr_map.as_ptr();
+
+    CoverageMap {
+        curr_map,
+        history_map: vec![0u8; COVERAGE_MAP_SIZE],
+        curr_map_addr,
+    }
+}
+```
+
+Ada dua langkah penting:
+
+Langkah A — Rust mengalokasikan buffer
+
+```rust
+let curr_map = vec![0u8; COVERAGE_MAP_SIZE];
+```
+
+Rust membuat buffer berukuran 64 KiB dan menginisialisasi seluruh byte menjadi nol.
+
+Langkah B — mengambil alamat buffer
+
+```rust
+let curr_map_addr = curr_map.as_ptr();
+```
+
+Misalnya alamat buffer:
+
+```text
+0x7ffff7000000
+```
+
+Maka alamat tersebut menunjuk ke elemen pertama `curr_map`.
+
+Perhatikan bahwa `as_ptr()` hanya mengambil alamat. Tidak membuat salinan buffer.
+
+### 3\. Alamat tersebut dimasukkan ke LucidContext
+
+Sekarang buka `src/context.rs`, sekitar baris 2900:
+
+```rust
+// Create coverage map
+
+let coverage = CoverageMap::new();
+
+let coverage_map_addr = coverage.addr();
+
+let coverage_map_size = coverage.curr_map.len();
+```
+
+Kemudian ketika membuat `LucidContext`:
+
+```rust
+Ok(LucidContext {
+    // ...
+
+    coverage,
+
+    coverage_map_addr,
+
+    coverage_map_size,
+
+    trace_hash: 0,
+
+    // ...
+})
+```
+
+Struktur `LucidContext` juga memiliki:
+
+```rust
+pub coverage: CoverageMap,
+
+coverage_map_addr: usize,
+
+coverage_map_size: usize,
+```
+
+Ada tiga hal yang perlu dibedakan:
+
+| Variabel          | Fungsi                        |
+| ----------------- | ----------------------------- |
+| coverage.curr_map | Buffer data yang sesungguhnya |
+| coverage_map_addr | Alamat buffer tersebut        |
+| coverage_map_size | Ukuran buffer                 |
+
+Jadi `LucidContext` memiliki buffer coverage sekaligus alamatnya.
+
+Sumber: [context.rs](https://github.com/h0mbre/Lucid/blob/5d72653dd3144ea6690adb16695ead7e7a4e3f58/src/context.rs?utm_source=chatgpt.com).
+
+### 4\. Bagaimana Bochs mendapatkan `LucidContext`?
+
+Ini bagian penghubung antara Rust dan Bochs.
+
+Perhatikan fungsi `jump_to_bochs()` di `context.rs`:
+
+```rust
+fn jump_to_bochs(contextp: *mut LucidContext) {
+    let context = LucidContext::from_ptr(contextp);
+
+    let rsp = context.bochs.rsp;
+    let entry = context.bochs.entry;
+
+    unsafe {
+        asm!(
+            "xor rdx, rdx",
+            "mov rsp, {0}",
+            "mov r15, {1}",
+            "jmp rax",
+
+            in(reg) rsp,
+            in(reg) contextp,
+            in("rax") entry,
+        );
+    }
+}
+```
+
+Perhatikan instruksi:
+
+```asm
+mov r15, {1}
+jmp rax
+```
+
+Lucid menggunakan register `R15` untuk menyimpan pointer `LucidContext`.
+
+Komentar source code juga menegaskan:
+
+```rust
+// R15 must point to LucidContext as per our calling convention
+```
+
+Artinya, ketika Bochs mulai berjalan, ia memiliki akses ke alamat struktur `LucidContext`.
+
+Hubungan memory Rust dan Bochs
+
+Rust – LucidContext
+
+`contextp`
+
+├── `coverage`
+
+│ └── `curr_map` (64 KiB)
+
+├── `coverage_map_addr`
+
+└── `coverage_map_size`
+
+R15 – pointer LucidContext
+
+Bochs dapat mengakses struktur context dan alamat coverage map.
+
+Bochs instrumentation
+
+Menggunakan alamat coverage map untuk memperbarui counter selama eksekusi.
+
+Dengan demikian, kedua bagian program bekerja terhadap buffer memory yang sama.
+
+### 5\. Setelah Bochs selesai, bagaimana Rust membaca coverage?
+
+Setelah eksekusi target selesai, alur kembali ke Rust melalui context switching.
+
+Rust menjalankan:
+
+```rust
+context.coverage.update_coverage()
+```
+
+Implementasi intinya:
+
+```rust
+self.curr_map
+    .iter_mut()
+    .zip(self.history_map.iter_mut())
+    .for_each(|(curr, hist)| {
+        if *curr > 0 {
+            let bucket = CoverageMap::bucket(*curr);
+
+            if *hist < bucket {
+                *hist = bucket;
+                new_coverage = true;
+            }
+
+            *curr = 0;
+        }
+    });
+```
+
+Di sini tidak ada proses menerima atau menyalin data dari Bochs.
+
+Rust cukup membaca `curr_map` karena Bochs sebelumnya sudah menulis ke alamat buffer tersebut.
+
+Setelah diperiksa:
+
+* `history_map` diperbarui.
+
+* `curr_map` dikosongkan.
+
+* Jika ada coverage baru, fungsi mengembalikan `true`.
+
+### 6\. Jadi, keseluruhan alurnya seperti ini
+
+* Rust: CoverageMap::new()
+
+    Membuat buffer 64 KiB.
+
+* Rust: coverage.addr()
+
+    Mengambil alamat buffer.
+
+* Rust: LucidContext
+
+    Menyimpan buffer, alamat, dan ukurannya.
+
+* jump_to_bochs()
+
+    Mengirim pointer context melalui R15.
+
+* Bochs
+
+    Instrumentasi mengakses coverage map dan memperbarui counter selama target berjalan.
+
+* Context switch kembali ke Rust
+
+    Eksekusi target selesai.
+
+* update_coverage()
+
+    Rust membaca buffer yang sama, memperbarui history, dan mengosongkan counter.
+
+### 7\. Sekarang bagian yang perlu kita temukan di source Bochs
+
+Kita sudah menemukan jalur Rust sampai pointer diberikan kepada Bochs. Tetapi ada satu bagian yang belum boleh kita simpulkan tanpa memeriksa implementasi C/C++:
+
+Bagaimana Bochs menghitung indeks `curr_map` dan menulis counter ke alamat tersebut?
+
+Saya ingin kita menemukan tiga hal berikut di source Bochs pada commit yang sama:
+
+| Yang dicari              | Pertanyaan                                                  |
+| ------------------------ | ----------------------------------------------------------- |
+| coverage_map_addr        | Di mana Bochs membaca alamat buffer?                        |
+| Coverage instrumentation | Di mana indeks map dihitung dari PC atau edge?              |
+| Counter update           | Apakah menggunakan ++, operasi XOR, atau mekanisme lainnya? |
+
+Khususnya, jangan sampai kita menganggap indeksnya pasti berasal dari PC saja. Bisa saja menggunakan kombinasi alamat instruksi sekarang dan sebelumnya, seperti pendekatan AFL.
+
+Langkah berikutnya: telusuri implementasi C/C++ Bochs yang mengakses `coverage_map_addr`, lalu ikuti sampai instruksi yang benar-benar menulis ke `curr_map`. Itu akan membuktikan seluruh mekanisme coverage dari sisi emulator hingga Rust.
+
+
+==============================
+Nah, sekarang mekanisme coverage di sisi C++ Bochs sudah terlihat jelas. Dan dugaanmu sebelumnya benar: Rust mengalokasikan `curr_map`, lalu Bochs menulis langsung ke memori tersebut melalui pointer yang disimpan di `LucidContext`.
+
+Hal penting lainnya: patch ini menunjukkan bahwa Lucid menggunakan edge coverage, bukan sekadar mencatat alamat instruksi yang dieksekusi.
+
+Mari kita telusuri dari awal eksekusi Bochs sampai hasilnya dibaca Rust.
+
+### 1\. Rust menyiapkan buffer coverage
+
+Di `src/coverage.rs`, Rust membuat buffer:
+
+```rust
+pub fn new() -> Self {
+    let curr_map = vec![0u8; COVERAGE_MAP_SIZE];
+    let curr_map_addr = curr_map.as_ptr();
+
+    CoverageMap {
+        curr_map,
+        history_map: vec![0u8; COVERAGE_MAP_SIZE],
+        curr_map_addr,
+    }
+}
+```
+
+Ukuran buffer:
+
+```rust
+COVERAGE_MAP_SIZE = 65536
+```
+
+Artinya ada 65.536 slot, masing-masing satu byte.
+
+Kemudian `src/context.rs` memasukkan alamat buffer ke `LucidContext`:
+
+```rust
+let coverage = CoverageMap::new();
+let coverage_map_addr = coverage.addr();
+let coverage_map_size = coverage.curr_map.len();
+```
+
+Keduanya disimpan di dalam struktur:
+
+```rust
+coverage_map_addr: usize,
+coverage_map_size: usize,
+pub coverage: CoverageMap,
+```
+
+Jadi `coverage_map_addr` adalah alamat memori buffer yang sama dengan `coverage.curr_map`.
+
+### 2\. Bochs mendapatkan akses ke LucidContext
+
+Dari alur sebelumnya, fungsi `jump_to_bochs()` melakukan:
+
+```asm
+mov r15, contextp
+jmp rax
+```
+
+Register `R15` membawa pointer ke `LucidContext`.
+
+Di sisi C++, patch memasukkan:
+
+```cpp
+#if BX_LUCID
+#include <lucid.h>
+#endif
+```
+
+Kemudian kode instrumentation menggunakan:
+
+```cpp
+g_lucid_ctx
+```
+
+Jadi ada satu hal yang perlu dibedakan:
+
+* `R15` membawa pointer context saat perpindahan eksekusi ke Bochs.
+
+* `g_lucid_ctx` adalah pointer global yang dipakai instrumentation C++.
+
+* `g_lucid_ctx->coverage_map_addr` menunjuk ke buffer milik Rust.
+
+Patch yang kamu kirim belum memperlihatkan bagian assignment `g_lucid_ctx` dari `R15`; bagian itu perlu kita telusuri di `lucid.h` atau kode integrasi lainnya.
+
+### 3\. Bochs menghitung hash edge coverage
+
+Ini bagian terpenting dari patch, di:
+
+`bochs/instrument/stubs/instrument.cc`
+
+```cpp
+static inline uint32_t dbj2_hash_coverage(
+    uint64_t src,
+    uint64_t dst
+) {
+    uint32_t hash = 5381;
+
+    hash = ((hash << 5) + hash) + (uint32_t)(src);
+    hash = ((hash << 5) + hash) + (uint32_t)(dst);
+
+    return hash & (g_lucid_ctx->coverage_map_size - 1);
+}
+```
+
+Perhatikan dua parameter:
+
+* `src`: alamat instruksi percabangan.
+
+* `dst`: alamat tujuan percabangan.
+
+Hash menggabungkan kedua alamat tersebut menggunakan algoritma DJB2.
+
+Secara matematis:
+
+h_0 = 5381h_1 = 33h_0 + srch_2 = 33h_1 + dst
+
+Kemudian:
+
+index = h_2 \\ \\&\\ (65536-1)
+
+Karena ukuran map adalah pangkat dua, operasi AND tersebut setara dengan modulo 65.536.
+
+Dengan demikian, dua edge yang berbeda bisa saja bertabrakan pada slot yang sama. Ini sifat umum coverage bitmap.
+
+### 4\. Bochs menulis langsung ke curr_map
+
+Berikut fungsi yang benar-benar menulis coverage:
+
+```cpp
+static inline void update_coverage_map(uint32_t hash) {
+    // Get the address of the coverage map
+    uint8_t *map_addr = g_lucid_ctx->coverage_map_addr;
+
+    // Mark this as hit
+    map_addr[hash]++;
+
+    // If it's been rolled-over to zero, make it one
+    if (map_addr[hash] == 0) {
+        map_addr[hash] = 1;
+    }
+}
+```
+
+Perhatikan baris:
+
+```cpp
+uint8_t *map_addr = g_lucid_ctx->coverage_map_addr;
+```
+
+C++ mendapatkan pointer buffer milik Rust.
+
+Lalu:
+
+```cpp
+map_addr[hash]++;
+```
+
+C++ langsung menaikkan counter pada slot tersebut.
+
+Tidak ada pengiriman data melalui socket, pipe, atau proses penyalinan ke struktur lain.
+
+Karena `map_addr` menunjuk ke backing memory `Vec<u8>` milik Rust, perubahan tersebut langsung terlihat pada `coverage.curr_map`.
+
+Contoh sederhana:
+
+Misalnya Bochs menemukan tiga edge dengan hash:
+
+```text
+Edge A -> hash 100
+Edge B -> hash 200
+Edge C -> hash 100
+```
+
+Setelah ketiganya dieksekusi, isi map:
+
+```text
+curr_map[100] = 2
+curr_map[200] = 1
+```
+
+Slot lainnya tetap nol.
+
+Jadi `curr_map` menyimpan hit count untuk setiap slot hash, bukan daftar alamat PC.
+
+### 5\. Kapan fungsi coverage dipanggil?
+
+Masih di `instrument.cc`:
+
+```cpp
+void bx_instr_cnear_branch_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint32_t hash =
+        dbj2_hash_coverage(branch_eip, new_eip);
+
+    update_coverage_map(hash);
+}
+
+void bx_instr_cnear_branch_not_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint32_t hash =
+        dbj2_hash_coverage(branch_eip, new_eip);
+
+    update_coverage_map(hash);
+}
+```
+
+Ada dua callback:
+
+* `bx_instr_cnear_branch_taken()`: dipanggil ketika conditional near branch diambil.
+
+* `bx_instr_cnear_branch_not_taken()`: dipanggil ketika conditional near branch tidak diambil.
+
+Keduanya menghitung hash dari pasangan alamat sumber dan tujuan, kemudian memperbarui map.
+
+Patch `ctrl_xfer16.cc`, `ctrl_xfer32.cc`, dan `ctrl_xfer64.cc` mengubah pemanggilan callback untuk kondisi tidak diambil.
+
+Contohnya:
+
+```cpp
+bx_address taken = PREV_RIP + i->ilen();
+
+BX_INSTR_CNEAR_BRANCH_NOT_TAKEN(
+    BX_CPU_ID,
+    PREV_RIP,
+    taken
+);
+```
+
+Di sini:
+
+* `PREV_RIP` adalah alamat instruksi branch.
+
+* `PREV_RIP + i->ilen()` adalah alamat instruksi berikutnya, karena branch tidak diambil.
+
+Jadi Lucid membedakan dua jalur dari instruksi branch yang sama.
+
+Contoh alur conditional branch
+
+```text
+        cmp eax, 10
+              |
+              v
+        je 0x401200
+              |
+        +-----+-----+
+        |           |
+     TAKEN       NOT TAKEN
+        |           |
+        v           v
+     0x401200    0x401105
+        |           |
+        v           v
+    hash(src,     hash(src,
+         dst)         dst)
+        |           |
+        +-----+-----+
+              |
+              v
+     update_coverage_map()
+              |
+              v
+       curr_map[hash]++
+```
+
+Alamat tujuan berbeda menghasilkan hash edge yang berbeda, kecuali terjadi collision.
+
+Catatan: instrumentation ini khusus callback `cnear` branch. Dari patch yang kamu kirim, jangan langsung menyimpulkan semua jenis instruksi control transfer, seperti far branch atau unconditional branch, ikut masuk ke coverage map.
+
+### 6\. Setelah Bochs selesai, Rust membaca curr_map
+
+Di sisi Rust, fungsi `CoverageMap::update_coverage()` membaca setiap byte:
+
+```rust
+for (i, count) in self.curr_map.iter_mut().enumerate() {
+    if *count > 0 {
+        let bucket = Self::bucket(*count);
+
+        if bucket > self.history_map[i] {
+            self.history_map[i] = bucket;
+            new_coverage = true;
+        }
+    }
+
+    *count = 0;
+}
+```
+
+Ini bagian yang menghubungkan hasil instrumentation Bochs dengan keputusan fuzzer.
+
+Urutannya:
+
+* Bochs menambah counter di `curr_map`.
+
+* Bochs menjalankan input sampai mencapai post-fuzz hook atau mekanisme keluar lainnya.
+
+* Eksekusi kembali ke sisi Lucid.
+
+* Rust menjalankan `coverage.update_coverage()`.
+
+* Rust melakukan bucketing terhadap counter.
+
+* Rust membandingkan hasilnya dengan `history_map`.
+
+* Jika menemukan bucket baru, `new_coverage` menjadi `true`.
+
+* `curr_map` dikosongkan untuk iterasi berikutnya.
+
+Contoh:
+
+| Counter Bochs | Bucket Rust |
+| ------------- | ----------- |
+| 0             | 0           |
+| 1             | 1           |
+| 2             | 2           |
+| 3             | 4           |
+| 4–7           | 8           |
+| 8–15          | 16          |
+| 16–31         | 32          |
+| 32–127        | 64          |
+| 128–255       | 128         |
+
+Mengapa menggunakan bucket? Agar fuzzer dapat membedakan variasi frekuensi eksekusi edge, bukan hanya apakah edge pernah dilalui.
+
+### 7\. Ada dua instrumentation berbeda: coverage dan trace hash
+
+Patch ini juga memperkenalkan fungsi:
+
+```cpp
+static inline uint64_t dbj2_hash_trace(
+    uint64_t src,
+    uint64_t dst
+) {
+    uint64_t hash = src;
+
+    if (hash == 0) {
+        hash = 5381;
+    }
+
+    hash = ((hash << 5) + hash) + (uint32_t)(dst);
+
+    return hash;
+}
+```
+
+Dipakai di:
+
+```cpp
+void bx_instr_before_execution(
+    unsigned cpu,
+    bxInstruction_c *i,
+    bx_address eip
+) {
+    if (g_lucid_ctx->cpu_mode != TRACE_HASH) {
+        return;
+    }
+
+    g_lucid_ctx->trace_hash =
+        dbj2_hash_trace(g_lucid_ctx->trace_hash, eip);
+}
+```
+
+Perhatikan perbedaannya:
+
+| Mekanisme     | Pemicu                                                     | Hasil                           |
+| ------------- | ---------------------------------------------------------- | ------------------------------- |
+| Edge coverage | Conditional branch taken/not taken                         | Counter pada curr_map           |
+| Trace hash    | Sebelum setiap instruksi, ketika cpu_mode == TRACE_HASH    | g_lucid_ctx->trace_hash         |
+| CmpLog        | Instruksi perbandingan tertentu, ketika cpu_mode == CMPLOG | Melaporkan operand perbandingan |
+
+`trace_hash` bukan bagian dari `curr_map`. Ia merupakan akumulasi hash alamat instruksi yang dieksekusi. Ini berguna untuk membandingkan jalur eksekusi secara lebih spesifik.
+
+### 8\. CmpLog juga diinstrumentasikan
+
+Contoh di `arith32.cc`:
+
+```cpp
+SET_FLAGS_OSZAPC_SUB_32(op1_32, op2_32, diff_32);
+
+BX_INST_REPORT_CMP(op1_32, op2_32, 32, RIP);
+```
+
+Macro-nya didefinisikan di `instrument.h`:
+
+```cpp
+#define BX_INST_REPORT_CMP(op1, op2, size, eip) \
+    do {                                        \
+        if (g_lucid_ctx->cpu_mode == CMPLOG)    \
+            g_lucid_report_cmps(                \
+                g_lucid_ctx,                    \
+                (size_t)(op1),                  \
+                (size_t)(op2),                  \
+                size,                           \
+                (size_t)(eip)                   \
+            );                                  \
+    } while (0)
+```
+
+Jadi saat mode `CMPLOG` aktif, Bochs melaporkan kedua operand, ukuran operand, dan alamat instruksi kepada fungsi Rust/C yang disediakan Lucid.
+
+Ini berbeda dari coverage: CmpLog membantu RedQueen mengetahui nilai yang dibandingkan program, sedangkan coverage membantu mengetahui apakah perubahan input menghasilkan jalur baru.
+
+### 9\. Gambaran lengkap alur Bochs → Rust
+
+### Alur pengumpulan coverage
+
+* Rust: `CoverageMap::new()`
+
+    Mengalokasikan `curr_map` berukuran 65.536 byte.
+
+* Rust: `LucidContext`
+
+    Menyimpan alamat dan ukuran map.
+
+* Rust: `jump_to_bochs()`
+
+    Mengirim pointer context melalui register `R15`, lalu melompat ke Bochs.
+
+* Bochs: `cpu.cc`
+
+    Menjalankan instruksi dan memanggil instrumentation callback.
+
+* Bochs: `instrument.cc`
+
+    Callback branch menghitung `dbj2_hash_coverage(src, dst)`.
+
+* Bochs: `update_coverage_map()`
+
+    Menulis langsung ke `curr_map[hash]`.
+
+* Bochs: `lucid_postfuzz_hook()`
+
+    Menandai batas akhir eksekusi fuzzing dan mengembalikan kontrol ke Lucid.
+
+* Rust: `coverage.update_coverage()`
+
+    Membaca counter, melakukan bucketing, membandingkan history, lalu mengosongkan map.
+
+* Rust: `handle_new_coverage()`
+
+    Memproses input yang menghasilkan coverage baru.
+
+### 10\. Satu hal yang masih perlu kita pastikan
+
+Ada tiga potongan kode yang menarik untuk ditelusuri lebih lanjut:
+
+* `g_lucid_ctx` — di mana pointer global ini diinisialisasi dan bagaimana ia terhubung dengan `R15`?
+
+* `lucid_postfuzz_hook()` — bagaimana Bochs mengembalikan kontrol ke Rust setelah satu iterasi fuzzing?
+
+* `g_lucid_report_cmps()` — bagaimana hasil CmpLog masuk ke mekanisme RedQueen?
+
+Khusus nomor pertama penting: patch memperlihatkan penggunaan `g_lucid_ctx`, tetapi belum memperlihatkan inisialisasinya. Jadi kita belum boleh menyamakan `g_lucid_ctx` dengan `R15` tanpa memeriksa kode integrasinya.
+
+Kesimpulan: `curr_map` bukan buffer yang dikumpulkan setelah Bochs selesai. Rust menyediakan buffer sebelum Bochs berjalan. Bochs mengisi buffer tersebut secara langsung setiap kali callback branch dipanggil. Setelah kontrol kembali, Rust membaca hasilnya. Inilah jembatan utama antara instrumentation C++ Bochs dan sistem coverage Rust Lucid.
+
+

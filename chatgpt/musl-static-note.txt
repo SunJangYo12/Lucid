@@ -1,0 +1,154 @@
+untuk compile bochs native pakai musl ini matikan -flto
+
+patch from dirty snapshot
+
+# claude
+
+Oke, static. Saya hentikan build dynamic yang sedang jalan, lalu build ulang secara static dan uji dengan compile lucid_bochs. Prosesnya sekitar setengah jam, kebanyakan untuk compile GCC.
+
+Checking how the gmp packaging affects the doc build.
+
+Comparing static build options for the host libraries.
+
+Request
+cd /home/claude/lucid_q/static && H=$PWD/hosttc P=$PWD/hostlibs && mkdir -p libsrc && cd libsrc && for f in ../../build/apt/{gmp_,mpfr4_,mpclib3_}*.orig.tar.*; do tar -xf $f; done; ls; export CC="$H/bin/x86_64-linux-musl-gcc -static --static" CXX="$H/bin/x86_64-linux-musl-g++ -static --static" PATH=$H/bin:$PATH MAKEINFO=true
+ls -d gmp*/doc␣
+(cd gmp*/ && { [ -f doc/Makefile.in ] || { mkdir -p doc; printf 'all:\ninstall:\n%%:\n\t@:\n' > doc/Makefile.in; }; } && ./configure --build=x86_64-pc-linux-gnu --host=x86_64-linux-musl --prefix=$P --disable-shared > conf.log 2>&1 && make -j2 > make.log 2>&1 && make install > inst.log 2>&1) && echo gmp-ok
+(cd mpfr*/ && ./configure --build=x86_64-pc-linux-gnu --host=x86_64-linux-musl --prefix=$P --disable-shared --with-gmp=$P > conf.log 2>&1 && make -j2 > make.log 2>&1 && make install > inst.log 2>&1) && echo mpfr-ok
+(cd mpc*/ && ./configure --build=x86_64-pc-linux-gnu --host=x86_64-linux-musl --prefix=$P --disable-shared --with-gmp=$P --with-mpfr=$P > conf.log 2>&1 && make -j2 > make.log 2>&1 && make install > inst.log 2>&1) && echo mpc-ok
+ls $P/lib
+Response
+gmp-6.3.0+dfsg
+mpc-1.3.1
+mpfr-4.2.1
+ls: cannot access 'gmp*/doc': No such file or directory
+gmp-ok
+mpfr-ok
+mpc-ok
+libgmp.a
+libgmp.la
+libmpc.a
+libmpc.la
+libmpfr.a
+libmpfr.la
+pkgconfig
+
+Building the GCC toolchain with static musl linking.
+
+Tuning the toolchain build options for size.
+
+Choosing the build and host triplets for the cross setup.
+
+Request
+cd /home/claude/lucid_q/static && H=$PWD/hosttc P=$PWD/hostlibs && git clone -q https://github.com/richfelker/musl-cross-make mcm 2>/dev/null; cd mcm && mkdir -p sources && cp ../../build/mcm/sources/gcc-13.3.0.tar.xz ../../build/mcm/sources/config.sub sources/ && git clone -q --depth 1 -b v1.2.4 https://github.com/kraj/musl musl-1.2.4.orig 2>/dev/null; rm -rf musl-1.2.4.orig/.git && cp -a ../../build/mcm/binutils-2.42.orig .␣
+cat > config.mak <<EOF
+TARGET = x86_64-linux-musl
+GCC_VER = 13.3.0
+BINUTILS_VER = 2.42
+MUSL_VER = 1.2.4
+GMP_VER =
+MPC_VER =
+MPFR_VER =
+LINUX_VER =
+COMMON_CONFIG += CC="$H/bin/x86_64-linux-musl-gcc -static --static" CXX="$H/bin/x86_64-linux-musl-g++ -static --static"
+COMMON_CONFIG += --build=x86_64-pc-linux-gnu --host=x86_64-pc-linux-gnu
+COMMON_CONFIG += MAKEINFO=true CFLAGS="-g0 -O2" CXXFLAGS="-g0 -O2" LDFLAGS="-s" --disable-nls
+BINUTILS_CONFIG += --disable-plugins
+GCC_CONFIG += --enable-default-pie --enable-languages=c,c++
+GCC_CONFIG += --disable-plugin --disable-lto
+GCC_CONFIG += --with-gmp=$P --with-mpfr=$P --with-mpc=$P
+EOF
+nohup sh -c 'make -j2 > ../mcm.log 2>&1; echo "make=$?" > ../done' >/dev/null 2>&1 &
+sleep 420; cat ../done 2>/dev/null; grep -nE "\*\*\* \[|^make.*Error" ../mcm.log | head
+Response
+[1]+  Done                    nohup sh -c 'make -j2 > ../mcm.log 2>&1; echo "make=$?" > ../done' > /dev/null 2>&1
+make=2
+133605:make[7]: *** [Makefile:843: Experiment.lo] Error 1
+133607:make[6]: *** [Makefile:572: all] Error 2
+133609:make[5]: *** [Makefile:471: all-recursive] Error 1
+133611:make[4]: *** [Makefile:403: all] Error 2
+133613:make[3]: *** [Makefile:7322: all-gprofng] Error 2
+133651:make[2]: *** [Makefile:1032: all] Error 2
+133653:make[1]: *** [Makefile:215: obj_binutils/.lc_built] Error 2
+133655:make: *** [Makefile:182: all] Error 2
+Request
+cd /home/claude/lucid_q/static/mcm && sed -i 's/^BINUTILS_CONFIG.*/BINUTILS_CONFIG += --disable-plugins --disable-gprofng --disable-gdb/' config.mak && rm -rf build ../done && nohup sh -c 'make -j2 > ../mcm.log 2>&1; echo "make=$?" > ../done' >/dev/null 2>&1 &
+sleep 540; cd /home/claude/lucid_q/static; cat done 2>/dev/null; grep -nE "\*\*\* \[|^make.*Error" mcm.log | head -5; ls mcm/build/local/x86_64-linux-musl/
+Response
+Makefile
+config.mak
+obj_binutils
+obj_gcc
+obj_musl
+obj_sysroot
+src_binutils
+src_gcc
+src_gcc_base
+src_musl
+Request
+cd /home/claude/lucid_q/static; for i in $(seq 57); do [ -f done ] && break; sleep 10; done; cat done 2>/dev/null || { echo masih-jalan; ls mcm/build/local/x86_64-linux-musl/obj_gcc; }; grep -nE "\*\*\* \[|^make.*Error" mcm.log | head -5
+Response
+make=0
+11737:make[4]: [Makefile:1819: x86_64-linux-musl/bits/largefile-config.h] Error 1 (ignored)
+11738:make[4]: [Makefile:1820: x86_64-linux-musl/bits/largefile-config.h] Error 1 (ignored)
+
+Build static selesai. Sekarang pasang musl patch Lucid, lalu build lucid_bochs dari salinan hasil ekstrak.
+
+Request
+cd /home/claude/lucid_q/static/mcm && make install > ../install.log 2>&1; echo "install=$?"; O=$PWD/output; cp -rn /usr/include/linux /usr/include/asm-generic $O/x86_64-linux-musl/include/; cp -rn /usr/include/x86_64-linux-gnu/asm $O/x86_64-linux-musl/include/
+cd .. && rm -rf musl-lucid && cp -a mcm/output musl-lucid && ../rep/ganti-musl.sh musl-lucid > ganti.log 2>&1; echo "ganti=$?"; rm -rf musl-lucid.backup-*; grep -E "OK:| T " ganti.log
+find musl-lucid -type f \( -name '*.a' -o -name '*.o' \) -exec musl-lucid/bin/x86_64-linux-musl-strip -g {} \; 2>/dev/null
+echo "ELF host yang masih dynamic:"; find musl-lucid/bin musl-lucid/libexec musl-lucid/x86_64-linux-musl/bin -type f -exec file {} + | grep ELF | grep -vE "statically linked|static-pie"␣
+du -sh musl-lucid; XZ_OPT='-9e -T1' tar -cJf musl-lucid-toolchain-static.tar.xz musl-lucid && ls -l *.xz
+rm -rf uji && mkdir uji && tar -C uji -xJf musl-lucid-toolchain-static.tar.xz
+U=$PWD/uji/musl-lucid; rm -rf Bochs && git -C ../build/Bochs worktree prune && cp -a ../build/Bochs Bochs-tmp && mv Bochs-tmp Bochs && cd Bochs/bochs && git checkout -q . && git clean -qxdf && patch -p1 -s < ../../../new/patches/bochs.patch && sed "s|/path/to/output|$U|g" ../../../new/bochs_configs/lucid_bochs.conf > ../../conf.sh && sh ../../conf.sh > ../../bconf.log 2>&1; echo "configure=$?"; make -j2 > ../../bmake.log 2>&1; echo "make=$?"; grep -nE "error:|Error [0-9]" ../../bmake.log | head | cut -c1-200; file bochs
+Response
+install=0
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+ganti=0
+0000000000000000 T lucid_take_snapshot
+0000000000000000 T passthrough_syscall3
+OK: musl Lucid terpasang di /home/claude/lucid_q/static/musl-lucid/x86_64-linux-musl
+ELF host yang masih dynamic:
+166M	musl-lucid
+-rw-r--r-- 1 root root 26349728 Dec 29 11:42 musl-lucid-toolchain-static.tar.xz
+configure=0
+make=0
+bochs: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, not stripped
+Checking the compiled build's symbols.
+Request
+cd /home/claude/lucid_q/e2e && B=/home/claude/lucid_q/static/Bochs/bochs/bochs; nm $B | grep -cE " (lucid_segv_handler|lucid_take_snapshot|lucid_postfuzz_hook)$"; ls /tmp/lucid_snapshot/config && rm -rf out-s && mkdir out-s && timeout 30 ../new/target/release/lucid --input-max-size 16 --input-signature a0a1a2a3a4a5a6a7a8a9aaabacadaeaf --seeds-dir seeds --output-dir out-s --bochs-image $B --bochs-args -f "$PWD/bochsrc.txt" -q -r /tmp/lucid_snapshot > run-s.log 2>&1; echo "exit=$? (124 = dihentikan timeout)"; grep -a -E "globals|edges|dirty" run-s.log | tail -3; ls out-s/crashes | wc -l; sha256sum /home/claude/lucid_q/static/*.xz
+Response
+2
+/tmp/lucid_snapshot/config
+exit=124 (124 = dihentikan timeout)
+globals: uptime: 0d 0h 0m 26s | fuzzers: 1 | iters: 874.40K | iters/s: 33739.63 | crashes: 23 | timeouts: 0
+coverage: edges: 6 | last find: 0h 0m 0s | map: 0.01%
+snapshot: dirty pages: 18 | dirty / total: 0.00000% | reset memcpys: 11
+23
+6f2f4c691a42ebae00daf506097d09d1d09a90ef30d2b8f0be60c5ccbc9071e6  /home/claude/lucid_q/static/musl-lucid-toolchain-static.tar.xz
+Checking the symbol list from the build output.
+
+Toolchain static sudah jadi, satu file 26 MB, jadi tidak perlu digabung lagi. lucid_bochs berhasil di-compile dengan salinan hasil ekstrak arsip ini. Binary-nya juga sudah saya jalankan sebentar di Lucid: sekitar 874 ribu iterasi dan 23 crash pada guest uji yang sama seperti sebelumnya.
+
+Semua program di toolchain ini static, jadi tidak bergantung pada glibc atau libgmp di Xubuntu 22.04. Saya belum mengujinya langsung di 22.04.
+
+bash
+tar -xJf musl-lucid-toolchain-static.tar.xz
+sudo apt install build-essential    # untuk make, dll.
+
+Lalu compile lucid_bochs. $L adalah repo Lucid, dan jalankan dari folder tempat kamu mengekstrak toolchain:
+
+bash
+T=$PWD/musl-lucid
+git clone https://github.com/bochs-emu/Bochs && cd Bochs
+git checkout b4f6a4a82853eee8d5ae6235e19eaf9e8ec7724a
+cd bochs && patch -p1 < $L/patches/bochs.patch
+sed "s|/path/to/output|$T|g" $L/bochs_configs/lucid_bochs.conf > conf.sh
+sh conf.sh && make -j$(nproc)
+
+Hasilnya file bochs, dan itulah lucid_bochs kamu.
+
+Musl sudah dipatch, jadi ganti-musl.sh tidak perlu dijalankan.
+LTO dimatikan supaya ukurannya kecil. Config Lucid tidak memakainya.

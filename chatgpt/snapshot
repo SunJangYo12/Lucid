@@ -1,0 +1,1001 @@
+newsnapshot => 6c3bc525f5d378d86f4696a698e671ad42033c33
+
+
+Alurnya perlu dipisahkan menjadi dua bagian: inisialisasi saat `main()` dijalankan dan loop yang menjalankan setiap testcase. Yang penting, snapshot awal Bochs dari GUI sudah dibuat sebelumnya; saat proses fuzzing dimulai, Lucid melanjutkan snapshot itu lalu mengambil snapshot internalnya sendiri sebelum instruksi guest pertama dijalankan.
+
+Saya akan merujuk khusus ke checkout `36396bfaf0ec005c424cb8eb3148112db564d91d`, bukan menganggap kode `main` terbaru sama dengan versi tersebut.
+
+Saya sudah menemukan source pada commit tersebut. File utamanya adalah `src/main.rs`, `src/context.rs`, `src/mutator.rs`, dan `src/snapshot.rs`. Berikut alur yang benar-benar tertulis di source, bukan pseudocode yang diasumsikan.
+
+### 1\. Alur awal dari `main()`
+
+Di [`src/main.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/main.rs?utm_source=chatgpt.com), urutannya adalah:
+
+```rust
+fn main() {
+    // 1. Baca --bochs-image
+    let Some(path) = get_arg_val("--bochs-image") else {
+        fatal!(...);
+    };
+
+    // 2. Load image Bochs ke memory
+    let bochs = load_bochs(path).unwrap_or_else(...);
+
+    // 3. Buat execution context
+    let mut lucid_context = Box::new(
+        LucidContext::new(bochs).unwrap_or_else(...)
+    );
+
+    // 4. Mulai eksekusi Bochs sampai snapshot
+    start_bochs(&mut lucid_context);
+
+    // 5. Cari signature input dalam memory
+    let Some(signature) = get_arg_val("--input-signature") else {
+        fatal!(...);
+    };
+    register_input(&mut lucid_context, signature).unwrap_or_else(...);
+
+    // 6. Mulai fuzzing
+    fuzz_loop(&mut lucid_context).unwrap_or_else(...);
+}
+```
+
+Source: [`main.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/main.rs?utm_source=chatgpt.com). GitHub
+
+Kita uraikan fungsi-fungsinya.
+
+### A. `load_bochs(path)`
+
+Lucid memuat executable Bochs ke address space proses fuzzer. Hasilnya berupa struktur `Bochs` yang menyimpan informasi seperti:
+
+* `image_base` dan `image_length`
+
+* `stack_base` dan `stack_length`
+
+* `entry`
+
+* `rsp`
+
+* area memory yang writable
+
+Jadi pada tahap ini Bochs belum mulai menjalankan guest. Lucid baru menyiapkan image executable Bochs di memory prosesnya.
+
+### B. `LucidContext::new(bochs)`
+
+Di [`context.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/context.rs?utm_source=chatgpt.com), fungsi ini menyiapkan komponen yang dibutuhkan selama fuzzing:
+
+* Memeriksa dukungan CPU untuk `xsave` atau `fxsr`.
+
+* Menyiapkan area penyimpanan extended CPU state Lucid dan Bochs.
+
+* Membuat MMU dengan `Mmu::new()`.
+
+* Menentukan area memory yang akan disnapshot.
+
+* Membuat scratch stack.
+
+* Membuat coverage map.
+
+* Membuat mutator dengan `Mutator::new(None, 1024)`.
+
+Perhatikan bahwa mutator sudah dibuat di sini, tetapi belum menjalankan mutasi. Mutasi baru terjadi di `fuzz_loop()`.
+
+Source: `LucidContext::new()`, khususnya baris 323–409. GitHub
+
+### C. `start_bochs(&mut lucid_context)`
+
+Ini bagian penting sebelum fuzzing dimulai.
+
+Source:
+
+```rust
+pub fn start_bochs(context: &mut LucidContext) {
+    context.mode = ExecMode::Lucid;
+    context.exit_reason = VmExit::StartBochs;
+
+    unsafe {
+        asm!(
+            "push r15",
+            "mov r15, {0}",
+            "call qword ptr [r15]",
+            "pop r15",
+            in(reg) context as *mut LucidContext,
+        );
+    }
+}
+```
+
+Fungsi ini memanggil `context_switch()` melalui pointer `context_switch` yang tersimpan di `LucidContext`.
+
+Kemudian `switch_handler()` membaca `exit_reason`:
+
+```rust
+if context.is_lucid_mode() {
+    match exit_reason {
+        VmExit::StartBochs => {
+            jump_to_bochs(contextp);
+        },
+        ...
+    }
+}
+```
+
+`jump_to_bochs()` kemudian:
+
+```rust
+asm!(
+    "xor rdx, rdx",
+    "mov rsp, {0}",
+    "mov r15, {1}",
+    "jmp rax",
+    in(reg) rsp,
+    in(reg) contextp,
+    in("rax") entry,
+    ...
+);
+```
+
+Artinya:
+
+* `RSP` diganti dengan stack milik Bochs.
+
+* `R15` diisi pointer `LucidContext`.
+
+* Eksekusi melompat ke entry point executable Bochs.
+
+Di sinilah eksekusi Bochs benar-benar dimulai. GitHub
+
+### 2\. Bagaimana snapshot internal pertama kali dibuat?
+
+Ketika Bochs yang dilanjutkan dari snapshot GUI mulai berjalan, Bochs akan mencapai bagian `cpu_loop()` yang memanggil `lucid_take_snapshot()`.
+
+Alurnya:
+
+```text
+main()
+  |
+  v
+load_bochs()
+  |
+  v
+LucidContext::new()
+  |
+  v
+start_bochs()
+  |
+  v
+context_switch()
+  |
+  v
+switch_handler()
+  |
+  v
+jump_to_bochs()
+  |
+  v
+[bochs] Bochs mulai berjalan
+  |
+  v
+[bochs] cpu_loop()
+  |
+  v
+[bochs] lucid_take_snapshot() merubah struktur TAKE_SNAPSHOT dan call asm
+  |
+  v
+context_switch()
+  |
+  v
+switch_handler()
+  |
+  v
+take_snapshot()
+  |
+  v
+restore_lucid_execution()
+  |
+  v
+Kembali ke main() + register_input
+  |
+  v
+fuzz_loop()
+  |
+  v
+generate_input + mutasi > salin ke struktur global LucidContext->input_buf_addr
+  |
+  v
+resume_bochs + mengatur context.exit_reason = VmExit::ResumeBochs;
+  |
+  v
+switch_handler + restore_bochs_execution()
+  |
+  v
+di guest harness call restore asm volatile("xchgw %bx, %bx");
+  |
+  v
+[BOCHS] lucid_postfuzz_hook() cek crash atau normal exit + merubah struktur
+        LucidContext->exit_reason = POST_FUZZ_HOOK
+  |
+  v
+switch_handler()
+  |
+  v
+restore_lucid_execution()
+
+
+
+```
+
+Di sisi Lucid, `switch_handler()` menangani `VmExit::TakeSnapshot`:
+
+```rust
+VmExit::TakeSnapshot => {
+    take_snapshot(contextp);
+    restore_lucid_execution(contextp);
+}
+```
+
+Lalu `take_snapshot()` di `snapshot.rs` melakukan tiga hal penting:
+
+```rust
+context.snapshot.fd = create_shmem(
+    contextp,
+    context.snapshot.base,
+    context.snapshot.length
+);
+
+context.snapshot.mmu = context.mmu.clone();
+
+context.snapshot.regs = context.bochs_regs.clone();
+```
+
+Jadi snapshot internal menyimpan:
+
+* Isi writable memory Bochs ke shared memory.
+
+* Salinan metadata MMU.
+
+* Salinan GPR Bochs.
+
+Perhatikan bahwa `take_snapshot()` ini bukan penyimpanan snapshot GUI ke disk. Ini snapshot internal yang akan digunakan berulang kali oleh fuzzing loop. GitHub +1
+
+### 3\. Setelah snapshot selesai: `register_input()`
+
+Setelah `start_bochs()` kembali ke `main()`, Lucid memanggil:
+
+```rust
+register_input(&mut lucid_context, signature)
+```
+
+Fungsi ini tidak menjalankan testcase. Tugasnya mencari signature 16 byte yang sudah ditanam di harness guest.
+
+Setelah signature ditemukan, Lucid menentukan dua alamat:
+
+```rust
+context.input_size_addr = sig_addr + 0x10;
+context.input_buf_addr  = sig_addr + 0x18;
+```
+
+Struktur input yang diasumsikan Lucid:
+
+```text
+Alamat signature
+       |
+       v
++--------------------------+
+| signature (16 bytes)     |
++--------------------------+  +0x10
+| input_size (8 bytes)     |
++--------------------------+  +0x18
+| input buffer             |
+|                          |
++--------------------------+
+```
+
+Ini yang memungkinkan Lucid menulis testcase langsung ke memory guest Bochs tanpa harus menjalankan program guest untuk mengirim input melalui mekanisme eksternal. GitHub
+
+### 4\. Loop utama: `fuzz_loop()`
+
+Sekarang bagian paling penting. Di `src/context.rs`, fungsi `fuzz_loop()` dimulai pada baris 837.
+
+Berikut potongan source aslinya:
+
+```rust
+pub fn fuzz_loop(context: &mut LucidContext) -> Result<(), LucidErr> {
+    context.stats.start_session(context.coverage.curr_map.len());
+
+    context.fuzzing = true;
+
+    loop {
+        // Restore Bochs snapshot state
+        let start = start_timer();
+        restore_snapshot(context)?;
+        end_timer(&mut context.stats.batch_restore, start);
+
+        // Get a new input
+        let start = start_timer();
+        context.mutator.generate_input();
+
+        // Insert the fuzzcase
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                context.mutator.input.as_ptr(),
+                context.input_buf_addr as *mut u8,
+                context.mutator.input.len()
+            );
+        }
+        end_timer(&mut context.stats.batch_mutator, start);
+
+        // Context switch into Bochs to resume
+        let start = start_timer();
+        resume_bochs(context);
+
+        // Check for error
+        if context.err.is_some() {
+            return Err(context.err.as_ref().unwrap().clone());
+        }
+
+        end_timer(&mut context.stats.batch_target, start);
+
+        // Check code coverage updates
+        let start = start_timer();
+        let coverage_results = context.coverage.update();
+
+        if coverage_results.0 {
+            if context.crash == 0 {
+                context.mutator.save_input();
+            }
+
+            context.stats.new_coverage(coverage_results.1);
+        }
+
+        end_timer(&mut context.stats.batch_coverage, start);
+
+        context.stats.update(context.crash);
+
+        if context.crash == 1 {
+            context.crash = 0;
+        }
+
+        if context.stats.report_ready() {
+            context.stats.report();
+        }
+    }
+}
+```
+
+Source: [`context.rs`, `fuzz_loop()`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/context.rs?utm_source=chatgpt.com). GitHub
+
+Kita ikuti urutan eksekusinya.
+
+### A. `restore_snapshot(context)`
+
+```rust
+restore_snapshot(context)?;
+```
+
+Ini dijalankan paling awal pada setiap iterasi.
+
+Di `snapshot.rs`, fungsi tersebut:
+
+```rust
+context.mmu.restore(&context.snapshot.mmu);
+
+let base = context.snapshot.base;
+let length = context.snapshot.length;
+let fd = context.snapshot.fd;
+
+restore_memory_block(base, length, fd)?;
+```
+
+`restore_memory_block()` menggunakan:
+
+```rust
+libc::mmap(
+    base as *mut libc::c_void,
+    length,
+    libc::PROT_READ | libc::PROT_WRITE,
+    libc::MAP_PRIVATE | libc::MAP_FIXED,
+    fd,
+    0
+);
+```
+
+Artinya, memory writable Bochs dipetakan kembali menggunakan isi snapshot. Metadata MMU juga dikembalikan.
+
+Jadi kondisi Bochs sebelum testcase baru dimulai dikembalikan ke kondisi awal snapshot. GitHub
+
+### B. `generate_input()`
+
+```rust
+context.mutator.generate_input();
+```
+
+Sekarang mutator menghasilkan input baru.
+
+Di `mutator.rs`, corpus awalnya adalah:
+
+```rust
+let corpus = vec![
+    vec![0x41, 0x41, 0x41, 0x41,
+         0x41, 0x41, 0x41, 0x41]
+];
+```
+
+`generate_input()` melakukan:
+
+```rust
+self.input.clear();
+
+let chosen_idx = self.rand() % self.corpus.len();
+
+self.input.extend_from_slice(
+    &self.corpus[chosen_idx]
+);
+
+let mutations = self.rand() % self.input.len();
+
+for _ in 0..mutations {
+    let idx = self.rand() % self.input.len();
+    self.input[idx] = (self.rand() % 256) as u8;
+}
+```
+
+Jadi alurnya:
+
+* Kosongkan input sebelumnya.
+
+* Pilih satu input dari corpus.
+
+* Salin input corpus ke buffer `self.input`.
+
+* Tentukan jumlah byte yang akan dimutasi.
+
+* Pilih posisi byte secara acak.
+
+* Ganti byte tersebut dengan nilai acak.
+
+Ini adalah mutator sederhana berbasis byte, bukan mutator yang memahami struktur syscall. GitHub
+
+### C. Salin input ke memory guest
+
+```rust
+core::ptr::copy_nonoverlapping(
+    context.mutator.input.as_ptr(),
+    context.input_buf_addr as *mut u8,
+    context.mutator.input.len()
+);
+```
+
+Input hasil mutasi disalin langsung ke alamat `input_buf_addr` di memory Bochs.
+
+Perhatikan: yang disalin di sini adalah isi buffer input, bukan seluruh struktur `LucidContext` dan bukan seluruh memory guest.
+
+### D. `resume_bochs(context)`
+
+```rust
+resume_bochs(context);
+```
+
+Fungsi ini mengatur:
+
+```rust
+context.mode = ExecMode::Lucid;
+context.exit_reason = VmExit::ResumeBochs;
+```
+
+Lalu memanggil `context_switch()`.
+
+Di `switch_handler()`:
+
+```rust
+VmExit::ResumeBochs => {
+    restore_bochs_execution(contextp);
+}
+```
+
+`restore_bochs_execution()` mengembalikan register Bochs dari snapshot, termasuk GPR dan extended CPU state, kemudian `ret` mengembalikan eksekusi ke titik Bochs yang disimpan.
+
+Dengan demikian, Bochs melanjutkan eksekusi dari titik snapshot internal, tetapi kali ini input di memory guest sudah diganti dengan hasil mutasi. GitHub +1
+
+### E. Bagaimana Bochs berhenti setelah satu testcase?
+
+Ketika guest selesai menjalankan testcase, harness menjalankan instruksi khusus:
+
+```asm
+xchg bx, bx
+```
+
+Di `bochs.patch`, bagian `bochs/cpu/data_xfer16.cc` memeriksa instruksi tersebut:
+
+```cpp
+#if BX_LUCID
+if (i->src() == i->dst()) {
+    // Check for crash
+    if (i->src() == 4 && g_lucid_ctx) {
+        g_lucid_ctx->crash = 1;
+        lucid_postfuzz_hook();
+    }
+
+    // Normal snapshot reset
+    if (i->src() == 3 && g_lucid_ctx) {
+        lucid_postfuzz_hook();
+    }
+}
+#endif
+```
+
+Untuk `xchg bx,bx`, nilai register yang diperiksa adalah `3`. Maka `lucid_postfuzz_hook()` dipanggil.
+
+Di sisi Rust, `switch_handler()` menangani:
+
+```rust
+VmExit::PostFuzzHook => {
+    restore_lucid_execution(contextp);
+}
+```
+
+Jadi Bochs menghentikan eksekusi testcase dan melakukan context switch kembali ke Lucid.
+
+Penting: `xchg bx,bx` bukan instruksi yang melakukan `mmap()` untuk memulihkan memory. Instruksi itu hanya memicu hook agar kontrol kembali ke Lucid. Pemulihan memory dilakukan oleh `restore_snapshot()` pada awal iterasi berikutnya. GitHub +1
+
+### F. `coverage.update()`
+
+Setelah `resume_bochs()` kembali, Lucid menjalankan:
+
+```rust
+let coverage_results = context.coverage.update();
+
+if coverage_results.0 {
+    if context.crash == 0 {
+        context.mutator.save_input();
+    }
+
+    context.stats.new_coverage(coverage_results.1);
+}
+```
+
+Dari `bochs.patch`, Bochs mencatat coverage ketika terjadi conditional branch:
+
+```cpp
+void bx_instr_cnear_branch_taken(
+    unsigned cpu,
+    bx_address branch_eip,
+    bx_address new_eip
+) {
+    uint64_t hash = dbj2_hash(branch_eip, new_eip);
+    update_coverage_map(hash);
+}
+```
+
+Artinya, Bochs menghitung hash berdasarkan alamat instruksi branch dan alamat tujuan branch, kemudian menambah hit count pada coverage map.
+
+Selanjutnya `CoverageMap::update()` membandingkan hit count saat ini dengan `history_map`. Hit count dikelompokkan ke bucket seperti 1, 2, 4, 8, 16, 32, 64, dan 128.
+
+Jika ditemukan coverage baru atau hitcount bucket yang lebih tinggi, `new_coverage` menjadi `true`. Input tersebut kemudian disimpan ke corpus, selama bukan crash. GitHub +1
+
+### 5\. Seluruh alur fuzzing dalam satu diagram
+
+`main()`
+
+src/main.rs
+
+`load_bochs()` → `LucidContext::new()`
+
+`start_bochs()`
+
+context.rs
+
+`context_switch()` → `jump_to_bochs()`
+
+Bochs menjalankan guest
+
+`cpu_loop()` → `lucid_take_snapshot()`
+
+`take_snapshot()`
+
+snapshot.rs
+
+Shared memory + MMU + GPR
+
+Kembali ke `main()`
+
+`register_input()` → `fuzz_loop()`
+
+Loop berulang
+
+`fuzz_loop()`
+
+* `restore_snapshot()`
+
+    Kembalikan memory dan MMU Bochs.
+
+* `generate_input()`
+
+    Pilih input dari corpus dan mutasikan.
+
+* `copy_nonoverlapping()`
+
+    Salin input ke buffer guest.
+
+* `resume_bochs()`
+
+    Context switch ke Bochs.
+
+* Guest menjalankan testcase
+
+    Bochs mencatat coverage selama eksekusi.
+
+* `xchg bx,bx`
+
+    Memanggil `lucid_postfuzz_hook()` untuk kembali ke Lucid.
+
+* `coverage.update()`
+
+    Periksa coverage dan simpan input jika menemukan coverage baru.
+
+* Ulangi dari `restore_snapshot()`
+
+### 6\. Dua detail penting dari checkout ini
+
+Pertama: `input_size_addr` ditemukan, tetapi tidak ditulis di loop ini.
+
+`register_input()` menyimpan alamat ukuran input dan buffer input. Namun, pada `fuzz_loop()` yang kita periksa, operasi penyalinan hanya menggunakan `input_buf_addr`; tidak ada penulisan ke `input_size_addr`.
+
+Ini masuk akal dengan mutator pada commit ini: corpus awalnya berisi 8 byte dan mutator hanya mengganti nilai byte, tidak menambah atau menghapus byte. Jadi panjang input tetap 8 byte.
+
+Kedua: snapshot tidak diambil ulang setiap testcase.
+
+`take_snapshot()` dilakukan ketika Bochs pertama kali mencapai `cpu_loop()` setelah snapshot disk dilanjutkan. Setelah itu, loop menggunakan snapshot yang sama berulang kali melalui `restore_snapshot()`.
+
+Dengan demikian, hubungan fungsi yang paling penting untuk dipahami adalah:
+
+| Fungsi                | Tugas                                      |
+| --------------------- | ------------------------------------------ |
+| start_bochs()         | Memulai Bochs pertama kali                 |
+| lucid_take_snapshot() | Memicu pengambilan snapshot internal       |
+| take_snapshot()       | Menyimpan kondisi awal Bochs               |
+| fuzz_loop()           | Mengatur seluruh iterasi fuzzing           |
+| restore_snapshot()    | Mengembalikan kondisi awal                 |
+| resume_bochs()        | Melanjutkan Bochs untuk testcase           |
+| lucid_postfuzz_hook() | Mengembalikan kontrol dari Bochs ke Lucid  |
+| coverage.update()     | Memutuskan apakah input layak masuk corpus |
+
+Semua ini merujuk ke commit [`36396bf`](https://github.com/SunJangYo12/Lucid/commit/36396bfaf0ec005c424cb8eb3148112db564d91d?utm_source=chatgpt.com), terutama [`main.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/main.rs?utm_source=chatgpt.com), [`context.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/context.rs?utm_source=chatgpt.com), dan [`snapshot.rs`](https://github.com/SunJangYo12/Lucid/blob/36396bfaf0ec005c424cb8eb3148112db564d91d/src/snapshot.rs?utm_source=chatgpt.com).
+
+Langkah berikutnya yang paling menarik adalah membedah `resume_bochs()` sampai ke instruksi `ret`, karena di situlah Bochs bisa melanjutkan dari titik snapshot tanpa mengulang boot guest.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Hubungannya sangat erat. Dalam Lucid, `mmap()` dan shared memory merupakan bagian penting dari mekanisme snapshot dan restore memori Bochs.
+
+Kita perlu memahami tiga hal terlebih dahulu:
+
+* Bagaimana Bochs mendapatkan dan menggunakan memori.
+
+* Bagaimana Lucid menyimpan kondisi memori untuk snapshot.
+
+* Bagaimana Lucid mengembalikan memori ke kondisi sebelumnya menggunakan `mmap()`.
+
+### 1\. Mengapa shared memory diperlukan?
+
+Bayangkan Lucid menjalankan Bochs sebagai bagian dari mekanisme eksekusinya.
+
+Bochs membutuhkan memori untuk menyimpan kondisi mesin virtual, misalnya:
+
+* RAM guest Linux.
+
+* Register dan state CPU (dikelola terpisah).
+
+* Struktur data internal emulator.
+
+* Data lain yang dibutuhkan selama emulasi.
+
+Lucid perlu mengetahui dan mengelola perubahan memori tersebut agar bisa membuat snapshot.
+
+Shared memory memungkinkan dua pihak mengakses backing memory yang sama melalui mapping masing-masing.
+
+Contoh konseptual:
+
+Lucid
+
+Virtual address A
+
+Bochs
+
+Virtual address B
+
+MAP_SHARED
+
+Backing memory yang sama
+
+Data fisik yang sama
+
+Misalnya:
+
+```text
+Lucid:
+0x70000000 ─────┐
+                |
+                +---- Shared Memory
+                |
+Bochs:          |
+0x50000000 ─────┘
+```
+
+Walaupun alamat virtual Lucid dan Bochs berbeda, keduanya dapat mengakses isi backing memory yang sama.
+
+Jika Bochs mengubah suatu byte, Lucid juga dapat melihat perubahan tersebut melalui mapping-nya.
+
+Ini adalah karakteristik `MAP_SHARED`.
+
+### 2\. Hubungannya dengan snapshot
+
+Misalnya Bochs memiliki memory sebesar 1 MB.
+
+Pada awalnya:
+
+```text
+Memory:
++----------------------+
+| 0x00 0x00 0x00 0x00  |
+| 0x00 0x00 0x00 0x00  |
+| ...                  |
++----------------------+
+```
+
+Lucid membuat snapshot ketika kondisi memori masih seperti itu.
+
+Kemudian Bochs berjalan dan mengubah beberapa byte:
+
+```text
+Sebelum:
++----------------------+
+| 00 00 00 00 00 00    |
++----------------------+
+
+Sesudah:
++----------------------+
+| AA BB CC 00 00 00    |
++----------------------+
+```
+
+Ketika Lucid ingin melakukan restore, kondisi memori harus dikembalikan:
+
+```text
++----------------------+
+| 00 00 00 00 00 00    |
++----------------------+
+```
+
+Nah, di sinilah backing file dan `mmap()` menjadi menarik.
+
+Lucid dapat menggunakan file-backed memory mapping sebagai sumber data snapshot. Ketika waktunya restore, mapping tersebut ditempatkan kembali pada alamat virtual yang sebelumnya digunakan oleh blok memori yang berubah.
+
+Jadi, Lucid tidak harus menyalin seluruh isi memori satu per satu menggunakan `memcpy()`.
+
+### 3\. Bagaimana mmap membantu restore?
+
+Misalkan Lucid memiliki backing file yang berisi kondisi memori snapshot.
+
+```text
+Snapshot backing file
++----------------------+
+| 00 00 00 00 00 00    |
+| 00 00 00 00 00 00    |
++----------------------+
+```
+
+Sementara memory mapping yang digunakan Bochs sudah berubah:
+
+```text
+Bochs memory mapping
++----------------------+
+| AA BB CC 00 00 00    |
+| 00 00 DD 00 00 00    |
++----------------------+
+```
+
+Lucid dapat menggunakan `mmap()` untuk memetakan kembali backing file snapshot ke alamat virtual yang sesuai.
+
+Secara konseptual:
+
+```c
+mmap(
+    original_address,
+    memory_size,
+    PROT_READ | PROT_WRITE,
+    MAP_SHARED | MAP_FIXED,
+    snapshot_fd,
+    file_offset
+);
+```
+
+Perhatikan `MAP_FIXED`.
+
+Flag ini meminta kernel menempatkan mapping pada alamat virtual yang ditentukan, menggantikan mapping yang sebelumnya menempati rentang tersebut.
+
+Hasilnya:
+
+```text
+SEBELUM RESTORE
+
+Virtual Address
++----------------------+
+| AA BB CC 00 00 00    |
++----------------------+
+
+        mmap()
+
+SESUDAH RESTORE
+
+Virtual Address
++----------------------+
+| 00 00 00 00 00 00    |
++----------------------+
+```
+
+Ini merupakan ilustrasi mekanismenya. Detail flag dan backing file yang digunakan harus mengikuti implementasi Lucid sebenarnya.
+
+### 4\. Mengapa ini lebih cepat daripada memcpy?
+
+Bandingkan dua pendekatan:
+
+Pendekatan memcpy:
+
+```c
+memcpy(
+    original_address,
+    snapshot_memory,
+    memory_size
+);
+```
+
+Kernel atau CPU harus menyalin byte dari sumber ke tujuan.
+
+Pendekatan mmap:
+
+```c
+mmap(
+    original_address,
+    memory_size,
+    PROT_READ | PROT_WRITE,
+    MAP_SHARED | MAP_FIXED,
+    snapshot_fd,
+    file_offset
+);
+```
+
+Kernel mengganti pemetaan virtual address agar menunjuk ke backing memory snapshot.
+
+Dengan demikian, tidak perlu melakukan penyalinan seluruh isi blok secara manual.
+
+Namun, `mmap()` tetap memiliki overhead kernel, pengelolaan page table, dan kemungkinan page fault ketika halaman diakses.
+
+### 5\. Hubungan ketiganya dalam Lucid
+
+Shared Memory
+
+Lucid dan Bochs dapat mengakses backing memory yang sama.
+
+Snapshot
+
+Mempertahankan sumber data untuk mengembalikan kondisi memori.
+
+mmap() Restore
+
+Memetakan kembali backing memory snapshot ke alamat virtual yang dibutuhkan.
+
+Bochs melanjutkan eksekusi
+
+Memori kembali ke kondisi snapshot.
+
+Ada satu hal penting yang perlu dibedakan:
+
+* `MAP_SHARED` berarti mapping berbagi perubahan melalui backing object yang sama.
+
+* Snapshot berarti menyimpan kondisi yang ingin dipulihkan.
+
+* `MAP_FIXED` berarti menempatkan mapping pada alamat virtual tertentu.
+
+Ketiganya bukan hal yang sama, tetapi dapat digunakan bersama dalam mekanisme snapshot.
+
+Untuk penelitian Lucid kita, saya menyarankan langkah berikutnya adalah membedah fungsi `restore_memory_block()` pada checkout commit `2578d4e908c3c91ca5db8f83ad1b3a9037e5cacb`.
+
+Di sana kita bisa melihat secara konkret:
+
+* Dari mana backing file snapshot berasal.
+
+* Bagaimana Lucid mengetahui alamat dan ukuran blok memori yang berubah.
+
+* Bagaimana `mmap()` menggantikan mapping lama.
+
+* Mengapa Lucid menggunakan mapping tersebut daripada `memcpy()`.
+
+Dengan begitu kita bisa memastikan mana yang benar-benar dilakukan Lucid, bukan sekadar ilustrasi konsep Linux.
+
+
+
+
+
+
+
+
+
+
+
+
+
+Hampir benar, tetapi ada satu hal yang perlu diluruskan: `mmap()` 1 MB memberikan rentang alamat virtual sebesar 1 MB, tetapi tidak berarti seluruh RAM fisiknya langsung dialokasikan dan diisi `0x00`.
+
+Misalnya:
+
+```c
+void *ptr = mmap(NULL, 1024 * 1024,
+                 PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS,
+                 -1, 0);
+```
+
+Misalkan hasilnya:
+
+```text
+ptr = 0x10000000
+```
+
+Maka rentang virtual address-nya:
+
+```text
+0x10000000  <-- alamat awal
+     |
+     | 1 MB = 1.048.576 byte
+     |
+0x10100000  <-- alamat akhir (exclusive)
+```
+
+Bagaimana isi memorinya?
+
+Untuk `MAP_ANONYMOUS`, secara semantik seluruh byte yang dibaca akan bernilai `0x00` pada awalnya.
+
+Namun, secara fisik:
+
+```text
+Virtual Memory
++---------------------------+
+| 0x10000000                |
+|                           |
+| 1 MB                      |
+|                           |
+| 0x10100000                |
++---------------------------+
+
+Physical Memory
++---------------------------+
+| Belum tentu dialokasikan  |
+| seluruhnya                |
++---------------------------+
+```
+
+Ketika program mulai mengakses halaman tertentu, kernel menyediakan halaman fisiknya (umumnya melalui demand paging).
+
+Jadi, pernyataan yang lebih tepat:
+
+`mmap()` 1 MB menghasilkan alamat awal dan menyediakan rentang virtual address sepanjang 1 MB. Untuk anonymous mapping, seluruh isinya secara logis bernilai nol, tetapi halaman fisik dapat dialokasikan secara bertahap ketika diakses.
+
+Inilah alasan mengapa `mmap()` bisa memetakan memori berukuran besar tanpa harus langsung menggunakan RAM fisik sebesar ukuran mapping tersebut.

@@ -1,0 +1,95 @@
+name: Build Lucid netfilter-fuzz kernel ISO
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "kernel-patch/**"
+      - "harness/**"
+      - ".github/workflows/lucid-kernel.yml"
+
+env:
+  KERNEL_TAG: v6.12
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            grub-pc-bin grub-common xorriso mtools cpio musl-tools
+
+      - name: Clone Linux ${{ env.KERNEL_TAG }}
+        run: |
+          git clone --depth 1 --branch "$KERNEL_TAG" \
+            https://github.com/torvalds/linux.git linux
+
+      - name: Apply lucid_fuzz syscall patch
+        run: |
+          cd linux
+          git apply --verbose target-linux-netlink/kernel-patch/lucid-fuzz-syscall.patch
+
+      - name: Configure kernel (minimal, UP, netfilter netlink built-in)
+        run: |
+          cd linux
+          make defconfig
+          ./scripts/config --disable SMP
+          ./scripts/config --disable MODULES
+          ./scripts/config --enable NETFILTER
+          ./scripts/config --enable NETFILTER_NETLINK
+          ./scripts/config --enable NETFILTER_ADVANCED
+          ./scripts/config --enable NET
+          ./scripts/config --enable INET
+          ./scripts/config --enable UNIX
+          ./scripts/config --enable BLK_DEV_INITRD
+          ./scripts/config --set-str CONFIG_CMDLINE \
+            "console=ttyS0 nr_cpus=1 panic=-1"
+          make olddefconfig
+
+      - name: Build bzImage
+        run: |
+          cd linux
+          make -j"$(nproc)" bzImage
+
+      - name: Build static harness init
+        run: |
+          mkdir -p initramfs
+          musl-gcc -static -O2 -o initramfs/init target-linux-netlink/harness/init.c
+          strip initramfs/init
+
+      - name: Pack initramfs
+        run: |
+          cd initramfs
+          echo init | cpio -o -H newc > ../initramfs.cpio
+          cd ..
+          gzip -9 -c initramfs.cpio > initramfs.cpio.gz
+
+      - name: Assemble bootable ISO (BIOS/grub)
+        run: |
+          mkdir -p iso/boot/grub
+          cp linux/arch/x86/boot/bzImage iso/boot/vmlinuz
+          cp initramfs.cpio.gz iso/boot/initrd.gz
+          cat > iso/boot/grub/grub.cfg <<'EOF'
+          set timeout=0
+          set default=0
+          menuentry "lucid-netfilter-fuzz" {
+            linux /boot/vmlinuz console=ttyS0 nr_cpus=1 panic=-1 \
+                  root=/dev/ram0 rdinit=/init
+            initrd /boot/initrd.gz
+          }
+          EOF
+          grub-mkrescue -o lucid-netfilter-fuzz.iso iso
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lucid-netfilter-fuzz-iso
+          path: |
+            lucid-netfilter-fuzz.iso
+            linux/vmlinux
+            linux/System.map

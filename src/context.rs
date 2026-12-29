@@ -1337,9 +1337,9 @@ fn trace_coverage_input(
     Ok(())
 }
 
-/// Execute all of the inputs found in the seeds directory so that we get a
-/// coverage baseline. This function will handle crashes and timeouts in the
-/// same way that it would if they were discovered via fuzzing
+/// Jalankan semua input yang ada di direktori seed sehingga kita mendapatkan
+/// dasar cakupan. Fungsi ini akan menangani crash dan batas waktu dengan
+/// cara yang sama seperti jika mereka ditemukan melalui fuzzing
 pub fn dry_run(context: &mut LucidContext) -> Result<(), LucidErr> {
     // Set the context fuzzing stage to dry run
     context.fuzzing_stage = FuzzingStage::DryRun;
@@ -1351,7 +1351,7 @@ pub fn dry_run(context: &mut LucidContext) -> Result<(), LucidErr> {
             i + 1,
             context.corpus.num_inputs()
         );
-        // Place the seed input in the mutator buf
+        // Tempatkan seed input in the mutator buf, tidak mutasi hanya copy buffer
         context
             .mutator
             .copy_input(context.corpus.get_input_by_idx(i).unwrap());
@@ -1373,8 +1373,12 @@ pub fn dry_run(context: &mut LucidContext) -> Result<(), LucidErr> {
                 let _ = handle_timeout(context, old_edge_count)?;
             }
             Ok(FuzzingResult::NewCoverage) => {
-                // The seed is already in the corpus, but its newly discovered
-                // edges still need to be recorded in the PC database.
+                // Seed sudah ada di korpus, tetapi edge-nya yang baru ditemukan
+                // edges yang baru ditemukan masih perlu dicatat dalam basis data PC.
+                // kenapa?
+                // karena coverage map hanya memberikan informasi edge coverage,
+                // sedangkan TraceCov ingin menyimpan daftar PC aktual yang dieksekusi.
+                // jadi Lucid run input sekali lagi dalam mode CpuMode::TraceCov
                 if context.coverage.get_edge_count() != old_edge_count {
                     trace_coverage_input(context, FuzzingResult::None)?;
                 }

@@ -1,0 +1,10 @@
+# bochsrc untuk boot ISO hasil CI (lucid-netfilter-fuzz.iso)
+romimage: file="BIOS-bochs-latest"
+vgaromimage: file="VGABIOS-lgpl-latest"
+ata0-master: type=cdrom, path="lucid-netfilter-fuzz.iso", status=inserted
+boot: cdrom
+com1: enabled=1, mode=file, dev=serial.log
+cpu: count=1
+megs: 256
+display_library: nogui
+speaker: enabled=0

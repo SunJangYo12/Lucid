@@ -1,0 +1,192 @@
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+index 7093ee21c..5b949627e 100644
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -386,6 +386,7 @@
+ 460	common	lsm_set_self_attr	sys_lsm_set_self_attr
+ 461	common	lsm_list_modules	sys_lsm_list_modules
+ 462 	common  mseal			sys_mseal
++463	common	lucid_fuzz		sys_lucid_fuzz
+ 
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 575810492..dbf1f9476 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -1078,6 +1078,7 @@ asmlinkage long sys_epoll_wait(int epfd, struct epoll_event __user *events,
+ 				int maxevents, int timeout);
+ asmlinkage long sys_ustat(unsigned dev, struct ustat __user *ubuf);
+ asmlinkage long sys_vfork(void);
++asmlinkage long sys_lucid_fuzz(const void __user *data, size_t len);
+ asmlinkage long sys_recv(int, void __user *, size_t, unsigned);
+ asmlinkage long sys_send(int, void __user *, size_t, unsigned);
+ asmlinkage long sys_oldumount(char __user *name);
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 87866b037..c56fb4a26 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -10,7 +10,8 @@ obj-y     = fork.o exec_domain.o panic.o \
+ 	    extable.o params.o \
+ 	    kthread.o sys_ni.o nsproxy.o \
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+-	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
++	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o \
++	    lucid_fuzz.o
+ 
+ obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
+ obj-$(CONFIG_MULTIUSER) += groups.o
+diff --git a/kernel/lucid_fuzz.c b/kernel/lucid_fuzz.c
+new file mode 100644
+index 000000000..39a328cb5
+--- /dev/null
++++ b/kernel/lucid_fuzz.c
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * lucid_fuzz: custom syscall harness for fuzzing kernel Netlink receive
++ * handlers under Lucid (https://github.com/h0mbre/Lucid), inspired by
++ * https://h0mbre.github.io/Lucid_Dreams_1/
++ *
++ * Stage 1: NETLINK_NETFILTER only. Other protocol IDs are parsed (so the
++ * on-disk input format stays stable) but not dispatched yet.
++ *
++ * Input format written by the userspace harness and mutated in place by
++ * Lucid between iterations:
++ *
++ *   struct lf_input_hdr { u32 total_len; u32 num_msgs; }
++ *   followed by up to LF_MAX_MSGS entries of:
++ *   struct lf_msg_hdr { u32 protocol; u32 msg_len; } + msg_len bytes
++ *
++ * Protocol IDs: ROUTE=0, XFRM=1, NETFILTER=2, CRYPTO=3.
++ */
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <linux/socket.h>
++#include <linux/net.h>
++#include <linux/netlink.h>
++#include <linux/slab.h>
++#include <linux/err.h>
++#include <net/net_namespace.h>
++
++#define LF_PROTO_ROUTE		0
++#define LF_PROTO_XFRM		1
++#define LF_PROTO_NETFILTER	2
++#define LF_PROTO_CRYPTO		3
++
++#define LF_MAX_INPUT	4096
++#define LF_MAX_MSGS	16
++
++struct lf_input_hdr {
++	__u32 total_len;
++	__u32 num_msgs;
++} __packed;
++
++struct lf_msg_hdr {
++	__u32 protocol;
++	__u32 msg_len;
++} __packed;
++
++struct lf_state {
++	unsigned char input[LF_MAX_INPUT];
++	struct socket *nf_sock;	/* NETLINK_NETFILTER kernel socket */
++};
++
++static struct lf_state fc;
++
++/* Runs exactly once: the very first real syscall entry (during the
++ * gui-bochs snapshot-creation run), never during a Lucid replay, since
++ * replays resume execution from inside lf_handle_input(), after this
++ * has already run and been captured in the snapshot.
++ */
++static int lf_init(void)
++{
++	int err;
++
++	if (fc.nf_sock)
++		return 0;
++
++	err = sock_create_kern(&init_net, PF_NETLINK, SOCK_RAW,
++				NETLINK_NETFILTER, &fc.nf_sock);
++	if (err)
++		fc.nf_sock = NULL;
++
++	return err;
++}
++
++static int lf_send_one(struct socket *sock, const void *data, size_t len)
++{
++	struct kvec iov = { .iov_base = (void *)data, .iov_len = len };
++	struct msghdr msg = { };
++
++	if (!sock)
++		return -ENOTCONN;
++
++	return kernel_sendmsg(sock, &msg, &iov, 1, len);
++}
++
++/* Parses fc.input (freshly copied from the userspace buffer each time this
++ * is re-entered) and dispatches each NETFILTER message to the real
++ * nfnetlink receive path via a genuine in-kernel netlink socket send -
++ * no internal APIs are bypassed or exported for this.
++ */
++static int lf_handle_input(const void __user *data, size_t len)
++{
++	struct lf_input_hdr *hdr;
++	size_t off;
++	unsigned int i;
++
++	/* LUCID TAKES SNAPSHOT HERE */
++	asm volatile("xchgw %dx, %dx");
++
++	if (len > sizeof(fc.input))
++		return -EINVAL;
++
++	if (copy_from_user(fc.input, data, len))
++		return -EFAULT;
++
++	if (len < sizeof(*hdr))
++		return -EINVAL;
++
++	hdr = (struct lf_input_hdr *)fc.input;
++	if (hdr->total_len > len || hdr->num_msgs > LF_MAX_MSGS)
++		return -EINVAL;
++
++	off = sizeof(*hdr);
++	for (i = 0; i < hdr->num_msgs; i++) {
++		struct lf_msg_hdr *mh;
++
++		if (off + sizeof(*mh) > hdr->total_len)
++			return -EINVAL;
++
++		mh = (struct lf_msg_hdr *)(fc.input + off);
++		off += sizeof(*mh);
++
++		if (off + mh->msg_len > hdr->total_len)
++			return -EINVAL;
++
++		if (mh->protocol == LF_PROTO_NETFILTER)
++			lf_send_one(fc.nf_sock, fc.input + off, mh->msg_len);
++
++		off += mh->msg_len;
++	}
++
++	/* LUCID RESTORES SNAPSHOT HERE (success path only - an early return
++	 * above skips this, so Lucid never sees bx,bx and the fuzzcase is
++	 * caught as a timeout instead)
++	 */
++	asm volatile("xchgw %bx, %bx");
++
++	return 0;
++}
++
++SYSCALL_DEFINE2(lucid_fuzz, const void __user *, data, size_t, len)
++{
++	int err;
++
++	err = lf_init();
++	if (err)
++		return err;
++
++	return lf_handle_input(data, len);
++}

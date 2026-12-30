@@ -87,12 +87,14 @@ jobs:
           }
           EOF
           grub-mkrescue -o lucid-netfilter-fuzz.iso iso
+          tar czf lucid-netfilter-fuzz.iso.tar.gz lucid-netfilter-fuzz.iso
+          tar czf linux/vmlinux.tar.gz linux/vmlinux
 
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: lucid-netfilter-fuzz-iso
           path: |
-            lucid-netfilter-fuzz.iso
-            linux/vmlinux
+            lucid-netfilter-fuzz.iso.tar.gz
+            linux/vmlinux.tar.gz
             linux/System.map

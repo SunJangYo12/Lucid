@@ -23,7 +23,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y \
-            build-essential bc bison flex libssl-dev libelf-dev \
+            build-essential git bc bison flex libssl-dev libelf-dev \
             grub-pc-bin grub-common xorriso mtools cpio musl-tools
 
       - name: Clone Linux ${{ env.KERNEL_TAG }}

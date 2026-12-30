@@ -21,8 +21,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          apt-get update
+          apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
             grub-pc-bin grub-common xorriso mtools cpio musl-tools
 
